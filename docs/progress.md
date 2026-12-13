@@ -272,6 +272,28 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   «Ir a mi posición» y tu fila fija al final si estás por debajo del 50).
 > - Todo aplica igual en `reborn web` (mismo frontend embebido y mismos comandos).
 
+> **Pestaña «Peticiones» de la app de escritorio (2026-12-13)** — **Implementado; simulado**
+> (sin servicios reales): la app habla con la web de peticiones (`reborn-requests`, servicio
+> aparte) con el token de su worker. La web copia cada 5 min de la base del coordinador el id,
+> nick y hash del token de los workers no revocados con nick (`deploy/export-workers.sh`), así
+> que el coordinador no cambia.
+> - Pestaña «Peticiones»: abiertas / en curso / hechas, filtro película/serie, búsqueda por
+>   título, «Solo las mías»; «Me la quedo» (`in_progress`), «Soltar» (`approved`) y «Marcar
+>   hecha». La que lleva otro no se puede tocar (409 `taken`). Portadas de TMDB (la CSP de la
+>   app admite ahora `https://image.tmdb.org` en `img-src`).
+> - «Subir»: los elementos identificados que responden a una petición abierta llevan la
+>   etiqueta «Petición» y, al ponerlos en cola, la petición pasa a «En curso». Al terminar una
+>   subida aceptada por el coordinador (o duplicada: ya está en Reborn), el worker avisa a la
+>   web (`POST /api/uploads`, `crates/worker/src/requests.rs`, por `net_guard`): película o
+>   episodio exacto se cierran; temporada/serie solo si Reborn la tiene completa. La web,
+>   además, revisa cada 15 min las «En curso» contra Reborn.
+> - Limitación: las series identificadas solo por TheTVDB (sin `tmdb_id`) no casan con
+>   peticiones ni se avisan (la web usa ids de TMDB).
+> - «Subidas» muestra la velocidad de cada subida en curso (media de los sondeos).
+> - Pruebas: `requests::tests` (informe desde los metadatos, URLs inseguras rechazadas) y, en
+>   `reborn-requests`, el test de subidores (token importado, en curso de otro, `/api/uploads`,
+>   barrido). UI revisada con `VITE_MOCK=1`.
+
 > **Pestaña «Subir» de la app de escritorio, MVP local (2026-12-07)** — **Validado real (película, TMDB)**:
 > sube archivos del propio equipo a la cuenta de Usenet del usuario, sin origen (ni AllDebrid
 > ni cuenta NZB), con los nombres normalizados del renombrador. Con un coordinador

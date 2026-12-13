@@ -12,6 +12,7 @@
 //! * Capabilities restrict the webview to these commands.
 
 mod media_renamer;
+mod requests;
 mod upload;
 
 use reborn_worker::WorkerConfig;
@@ -268,7 +269,10 @@ pub fn run() {
             upload::up_pause,
             upload::up_cancel,
             upload::up_dismiss,
-            upload::up_nzb
+            upload::up_nzb,
+            requests::rq_me,
+            requests::rq_list,
+            requests::rq_set_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running reborn");

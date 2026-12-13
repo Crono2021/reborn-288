@@ -775,7 +775,15 @@ impl LocalUploads {
                 own_pause,
             )
             .await;
+            // In Reborn now (published, or the catalog already had it): the
+            // request site closes the requests it answers.
+            let in_reborn = result.duplicate
+                || (result.result.is_ok()
+                    && matches!(result.coordinator, Some(LocalPublicationStatus::Submitted)));
             me.finish(&id, &observer, result);
+            if in_reborn && let Some(m) = &job.metadata {
+                crate::requests::report_in_background(&ctx, m);
+            }
         });
     }
 

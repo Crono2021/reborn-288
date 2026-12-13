@@ -471,6 +471,55 @@ export const uploads = {
   nzb: (id: string) => call<string | null>("up_nzb", { id }),
 };
 
+// ---------------------------------------------------------------------------
+// «Peticiones» (src-tauri/src/requests.rs): the request site, signed in with
+// this worker's coordinator token. Finished uploads are reported by the worker.
+
+export type RequestStatus = "pending" | "approved" | "in_progress" | "rejected" | "done";
+export interface RequestItem {
+  id: number;
+  type: "movie" | "series";
+  tmdb_id: number;
+  /** `null` = the whole series (or a film). */
+  season: number | null;
+  /** `null` = the whole season. */
+  episode: number | null;
+  status: RequestStatus;
+  votes: number;
+  title: string | null;
+  year: number | null;
+  poster: string | null;
+  note: string | null;
+  handled_by: string | null;
+  source: string | null;
+  /** «En curso» with this worker. */
+  mine: boolean;
+  created_at: number;
+  updated_at: number;
+}
+export interface RequestQuery {
+  status?: "open" | "in_progress" | "done";
+  kind?: "movie" | "series";
+  q?: string;
+  tmdb?: number[];
+  offset?: number;
+}
+export const requests = {
+  me: () => call<{ label: string; uploader: boolean }>("rq_me"),
+  list: (query: RequestQuery) => call<{ total: number; items: RequestItem[] }>("rq_list", { query: { tmdb: [], offset: 0, ...query } }),
+  setStatus: (id: number, status: "in_progress" | "approved" | "done") => call<null>("rq_set_status", { id, status }),
+};
+
+/** True when uploading this identified item answers (part of) the request. */
+export function answersRequest(r: RequestItem, it: { kind: MediaKind; tmdb: number; season: number; episodes: number[] }): boolean {
+  if (r.tmdb_id !== it.tmdb) return false;
+  if (it.kind === "movie") return r.type === "movie";
+  if (r.type !== "series") return false;
+  if (r.season === null) return true;
+  if (r.season !== it.season) return false;
+  return r.episode === null || it.episodes.length === 0 || it.episodes.includes(r.episode);
+}
+
 /**
  * Files or folders dragged from the OS onto the window (Tauri's native
  * drag-drop: the webview gets real paths, which HTML5 `drop` never exposes).

@@ -2,6 +2,7 @@
 
 use crate::config::{Paths, SourceKind, UsenetProfile};
 use crate::local_upload::{LocalJob, LocalUploadView, LocalUploads};
+use crate::requests::{RequestPage, RequestQuery, RequestsClient, RequestsMe};
 use crate::runner::{self, RunObserver, WorkerContext};
 use crate::secrets::{LayeredStore, SecretStore, names};
 use crate::{WorkerConfig, coordinated};
@@ -182,6 +183,37 @@ impl LocalService {
             return Err("nick_required".into());
         }
         self.local_uploads.start(ctx, job).map_err(err)
+    }
+
+    async fn requests_client(&self) -> Res<RequestsClient> {
+        let ctx = self.ctx.read().await.clone();
+        RequestsClient::for_context(&ctx).map_err(err)
+    }
+
+    /// Who the request site says this worker is (its nick).
+    pub async fn requests_me(&self) -> Res<RequestsMe> {
+        self.requests_client().await?.me().await.map_err(err)
+    }
+
+    /// Requests on the request site.
+    pub async fn requests_list(&self, query: RequestQuery) -> Res<RequestPage> {
+        self.requests_client()
+            .await?
+            .list(&query)
+            .await
+            .map_err(err)
+    }
+
+    /// Takes a request («En curso»), lets it go (`approved`) or marks it done.
+    pub async fn requests_set_status(&self, id: u64, status: &str) -> Res<()> {
+        if !matches!(status, "in_progress" | "approved" | "done") {
+            return Err("requests_forbidden".into());
+        }
+        self.requests_client()
+            .await?
+            .set_status(id, status)
+            .await
+            .map_err(err)
     }
 
     pub fn local_uploads(&self) -> Vec<LocalUploadView> {

@@ -60,6 +60,7 @@ export function installMocks() {
       return (a.scope === "upload" ? mrUpload : mr)(cmd, a);
     }
     if (cmd.startsWith("up_")) return uploadsMock(cmd, (args ?? {}) as Record<string, unknown>);
+    if (cmd.startsWith("rq_")) return requestsMock(cmd, (args ?? {}) as Record<string, unknown>, () => joined, q.get("requests"));
     const el = (Date.now() - t0) / 1000;
     const now = Math.floor(Date.now() / 1000);
     switch (cmd) {
@@ -302,3 +303,52 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
     }
   };
 }
+
+/** «Peticiones»: a few requests; `?requests=unauthorized` acts as an unknown worker. */
+function requestsMock(cmd: string, a: Record<string, unknown>, joined: () => boolean, scenario: string | null) {
+  const st = requestsState;
+  if (!joined()) throw "requests_not_joined";
+  if (scenario === "unauthorized") throw "requests_unauthorized";
+  switch (cmd) {
+    case "rq_me": return { label: "zeta", uploader: true };
+    case "rq_list": {
+      const q = a.query as { status?: string; kind?: string; q?: string; tmdb?: number[]; offset?: number };
+      const statuses = q.status === "done" ? ["done"] : q.status === "in_progress" ? ["in_progress"] : ["pending", "approved", "in_progress"];
+      const items = st.items
+        .filter((r) => statuses.includes(r.status))
+        .filter((r) => !q.kind || r.type === q.kind)
+        .filter((r) => !q.q || (r.title ?? "").toLowerCase().includes(q.q.toLowerCase()))
+        .filter((r) => !q.tmdb?.length || q.tmdb.includes(r.tmdb_id))
+        .sort((x, y) => y.votes - x.votes);
+      return structuredClone({ total: items.length, items: items.slice(q.offset ?? 0, (q.offset ?? 0) + 200) });
+    }
+    case "rq_set_status": {
+      const r = st.items.find((x) => x.id === a.id);
+      if (!r) throw "requests_not_found";
+      if (r.status === "in_progress" && !r.mine) throw "requests_taken";
+      r.status = a.status as typeof r.status;
+      r.mine = a.status === "in_progress";
+      r.handled_by = a.status === "approved" ? null : "zeta";
+      return null;
+    }
+    default: return null;
+  }
+}
+
+const requestsState = (() => {
+  const now = Math.floor(Date.now() / 1000);
+  type R = { id: number; type: "movie" | "series"; tmdb_id: number; season: number | null; episode: number | null; status: "pending" | "approved" | "in_progress" | "done"; votes: number; title: string; year: number; poster: string | null; note: string | null; handled_by: string | null; source: string | null; mine: boolean; created_at: number; updated_at: number };
+  const r = (id: number, type: R["type"], tmdb_id: number, title: string, year: number, votes: number, extra: Partial<R> = {}): R => ({
+    id, type, tmdb_id, season: null, episode: null, status: "pending", votes, title, year, poster: null, note: null, handled_by: null, source: null, mine: false, created_at: now - id * 3600, updated_at: now - id * 600, ...extra,
+  });
+  return {
+    items: [
+      r(1, "movie", 693134, "Dune: Parte dos", 2024, 14, { status: "approved" }),
+      r(2, "series", 136315, "The Bear", 2022, 9, { season: 3 }),
+      r(3, "movie", 348, "Alien, el octavo pasajero", 1979, 6, { status: "in_progress", handled_by: "kiko88" }),
+      r(4, "series", 1399, "Juego de tronos", 2011, 4, { season: 2, episode: 5, status: "in_progress", handled_by: "zeta", mine: true }),
+      r(5, "movie", 603, "Matrix", 1999, 0, { source: "Moria", note: "Enlaces caídos" }),
+      r(6, "movie", 27205, "Origen", 2010, 3, { status: "done", handled_by: "n0va" }),
+    ],
+  };
+})();
