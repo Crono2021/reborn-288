@@ -914,12 +914,18 @@ impl Session {
             MediaKind::Tv => {
                 let show = Self::show_values(c);
                 let eps = Self::episodes_values(it, &show);
-                let show_folder = naming::tv_show_folder(naming::TV_SHOW_FOLDER, &show);
-                let season_folder = naming::tv_season_folder(
-                    naming::TV_SEASON_FOLDER,
-                    naming::TV_FILENAME,
-                    i64::from(it.season),
-                    &eps[0],
+                let show_folder = fsops::shorten(
+                    &naming::tv_show_folder(naming::TV_SHOW_FOLDER, &show),
+                    fsops::MAX_NAME_BYTES,
+                );
+                let season_folder = fsops::shorten(
+                    &naming::tv_season_folder(
+                        naming::TV_SEASON_FOLDER,
+                        naming::TV_FILENAME,
+                        i64::from(it.season),
+                        &eps[0],
+                    ),
+                    fsops::MAX_NAME_BYTES,
                 );
                 for comp in [&show_folder, &season_folder] {
                     if let Err(p) = fsops::check_component(comp) {
@@ -980,6 +986,8 @@ impl Session {
             .unwrap_or_default();
         let stacked = it.parts.len() > 1;
         let mut moves = Vec::new();
+        // the name every file of the item starts with, before its suffixes
+        let base_name;
         match it.kind {
             MediaKind::Movie => {
                 let base = naming::movie_destination(
@@ -990,6 +998,7 @@ impl Session {
                 if base.is_empty() {
                     return Err("name_empty".into());
                 }
+                base_name = base.clone();
                 // MovieRenamer.getStackingString: " " + marker, or " CD<n>"
                 let stacking = |n: u32, marker: &str| {
                     if !stacked {
@@ -1040,6 +1049,7 @@ impl Session {
                 if base.is_empty() {
                     return Err("name_empty".into());
                 }
+                base_name = base.clone();
                 let target_dir = if self.options.tv_organize {
                     let root = self
                         .options
@@ -1047,12 +1057,18 @@ impl Session {
                         .as_ref()
                         .filter(|r| !r.trim().is_empty())
                         .ok_or_else(|| "no_tv_root".to_string())?;
-                    let show_folder = naming::tv_show_folder(naming::TV_SHOW_FOLDER, &show);
-                    let season_folder = naming::tv_season_folder(
-                        naming::TV_SEASON_FOLDER,
-                        naming::TV_FILENAME,
-                        i64::from(it.season),
-                        &eps[0],
+                    let show_folder = fsops::shorten(
+                        &naming::tv_show_folder(naming::TV_SHOW_FOLDER, &show),
+                        fsops::MAX_NAME_BYTES,
+                    );
+                    let season_folder = fsops::shorten(
+                        &naming::tv_season_folder(
+                            naming::TV_SEASON_FOLDER,
+                            naming::TV_FILENAME,
+                            i64::from(it.season),
+                            &eps[0],
+                        ),
+                        fsops::MAX_NAME_BYTES,
                     );
                     for comp in [&show_folder, &season_folder] {
                         if let Err(p) = fsops::check_component(comp) {
@@ -1101,6 +1117,28 @@ impl Session {
                             .unwrap_or_default(),
                     );
                     moves.push((s.path.clone(), target_dir.join(name)));
+                }
+            }
+        }
+        // too long for the file system (a long episode title, many
+        // episodes or audio tracks…): shorten the shared name so the
+        // longest file fits, keeping every suffix and extension
+        let longest = moves
+            .iter()
+            .map(|(_, to)| name_of(to).len())
+            .max()
+            .unwrap_or(0);
+        if longest > fsops::MAX_NAME_BYTES {
+            let keep = base_name
+                .len()
+                .saturating_sub(longest - fsops::MAX_NAME_BYTES);
+            let short = fsops::shorten(&base_name, keep);
+            if short.is_empty() {
+                return Err(problem_code(NameProblem::TooLong).into());
+            }
+            for (_, to) in &mut moves {
+                if let Some(rest) = name_of(to).strip_prefix(&base_name) {
+                    *to = to.with_file_name(format!("{short}{rest}"));
                 }
             }
         }
@@ -1963,6 +2001,58 @@ mod tests {
         assert_eq!(tv_plan.metadata.tvdb_id, Some(73244));
         assert_eq!(tv_plan.metadata.season, Some(2));
         assert_eq!(tv_plan.metadata.episodes, vec![3]);
+    }
+
+    #[test]
+    fn upload_plan_shortens_names_too_long_for_the_file_system() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        let video = "[NF] Mobile Suit Zeta Gundam BDrip 01 [4095CE32].mkv";
+        write(&root.join(video), b"episode");
+        write(
+            &root.join("[NF] Mobile Suit Zeta Gundam BDrip 01 [4095CE32].spa.ass"),
+            b"sub",
+        );
+
+        let mut tv = Session::for_upload();
+        tv.scan(&[root.to_path_buf()], ScanMode::Tv);
+        let zeta = tv
+            .items
+            .iter_mut()
+            .find(|item| item.kind == MediaKind::Tv)
+            .expect("zeta");
+        let id = zeta.id;
+        zeta.season = 1;
+        zeta.episodes = vec![1];
+        // multi-byte, so the cut must respect character boundaries
+        zeta.episode_titles
+            .insert((1, 1), "黒いガンダム ".repeat(30));
+        zeta.chosen = Some(Candidate {
+            kind: MediaKind::Tv,
+            seasons_count: 1,
+            ..movie("Mobile Suit Zeta Gundam", 1985, "13674")
+        });
+
+        let view = tv.views().into_iter().find(|v| v.id == id).expect("view");
+        assert_eq!(view.status, Status::Ready, "{view:#?}");
+        let plan = tv.upload_plan(id).expect("plan");
+        assert_eq!(plan.files.len(), 2);
+        let (video_name, sub_name) = (&plan.files[0].1, &plan.files[1].1);
+        assert!(
+            video_name.starts_with("01x01 - 黒いガンダム"),
+            "{video_name}"
+        );
+        assert!(video_name.ends_with(".mkv"), "{video_name}");
+        assert!(sub_name.ends_with(".spa.ass"), "{sub_name}");
+        for (_, name) in &plan.files {
+            assert!(name.len() <= fsops::MAX_NAME_BYTES, "{name}");
+            fsops::check_component(name).expect("valid name");
+        }
+        // both files keep the same shortened name
+        assert_eq!(
+            video_name.trim_end_matches(".mkv"),
+            sub_name.trim_end_matches(".spa.ass")
+        );
     }
 
     #[test]

@@ -181,13 +181,31 @@ pub enum NameProblem {
     BadCharacter,
 }
 
+/// Longest file or folder name, in bytes, every common file system takes.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// `name` cut to at most `max` bytes, on a character boundary, without the
+/// separators the cut leaves at the end. Unchanged when it already fits.
+pub fn shorten(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_string();
+    }
+    let mut end = max;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end]
+        .trim_end_matches(|c: char| c.is_whitespace() || " .,-_([{".contains(c))
+        .to_string()
+}
+
 /// Checks one path component against the rules of all three platforms, so
 /// names stay portable between them.
 pub fn check_component(name: &str) -> Result<(), NameProblem> {
     if name.trim().is_empty() || name == "." || name == ".." {
         return Err(NameProblem::Empty);
     }
-    if name.len() > 255 {
+    if name.len() > MAX_NAME_BYTES {
         return Err(NameProblem::TooLong);
     }
     if name.chars().any(|c| {
@@ -275,5 +293,17 @@ mod tests {
         assert!(check_component("COM0").is_ok());
         assert!(check_component("Console.mkv").is_ok());
         assert_eq!(check_component(&"a".repeat(256)), Err(NameProblem::TooLong));
+    }
+
+    #[test]
+    fn shortens_on_char_boundaries() {
+        assert_eq!(shorten("Dune (2021)", 255), "Dune (2021)");
+        assert_eq!(shorten("Dune (2021)", 6), "Dune");
+        // «ガ» takes three bytes: never cut in half
+        assert_eq!(shorten("aガンダム", 2), "a");
+        let long = format!("{} (720p)", "ガ".repeat(100));
+        let short = shorten(&long, MAX_NAME_BYTES);
+        assert!(short.len() <= MAX_NAME_BYTES);
+        assert!(check_component(&short).is_ok());
     }
 }
