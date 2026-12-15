@@ -28,22 +28,98 @@ pub fn set_total_ram_source(source: fn() -> Option<u64>) -> bool {
 }
 
 /// Detects the RAM this process may use.
-/// Linux: `/proc/meminfo` `MemTotal`, lowered to the tightest cgroup memory
-/// limit of the process (containers, systemd `MemoryMax=`). Other platforms
-/// (or a missing/unreadable source): `None`, and the caller falls back to
-/// the 128 MiB lower clamp.
+/// - Linux: `/proc/meminfo` `MemTotal`, lowered to the tightest cgroup memory
+///   limit of the process (containers, systemd `MemoryMax=`).
+/// - Windows: physical memory via `GlobalMemoryStatusEx` (`kernel32`).
+/// - macOS: physical memory via `sysctlbyname("hw.memsize")`.
+/// - Other platforms (or a missing/unreadable source): `None`, and the caller
+///   falls back to the 128 MiB lower clamp.
 pub fn detect_total_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let host = read_linux_memtotal()?;
         Some(read_linux_cgroup_limit().map_or(host, |limit| limit.min(host)))
     }
-    // No sysinfo-style dependency is available in this workspace; keep the
-    // conservative 128 MiB default on non-Linux hosts.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_total_ram()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        read_macos_total_ram()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         None
     }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_total_ram() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<MemoryStatusEx>() == 64);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a valid stack-allocated `MEMORYSTATUSEX` with
+    // `dw_length` set to its exact byte size as required by Win32.
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    (ok != 0 && status.ull_total_phys > 0).then_some(status.ull_total_phys)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_total_ram() -> Option<u64> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let mut total: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `"hw.memsize"` is a static NUL-terminated C string, `total` is a
+    // writable `u64` whose byte length is passed in `size`, and `newp` is null.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut total).cast::<c_void>(),
+            &raw mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u64>() && total > 0).then_some(total)
 }
 
 #[cfg(target_os = "linux")]
@@ -154,5 +230,17 @@ mod tests {
         if let (Some(host), Some(seen)) = (read_linux_memtotal(), detect_total_ram()) {
             assert!(seen <= host);
         }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn detects_real_host_ram_on_desktop_os() {
+        let total = detect_total_ram().expect("host RAM should be detected");
+        assert!(total >= 64 * 1024 * 1024, "unexpectedly small RAM: {total}");
+        let budget = budget_for(total);
+        assert!(
+            (1024 * 1024..=AUTO_RAM_MAX_BYTES).contains(&budget),
+            "budget out of range: {budget}"
+        );
     }
 }
