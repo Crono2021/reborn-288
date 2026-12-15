@@ -92,6 +92,35 @@ enum Cmd {
     },
     /// Restore original names after downloading a random-name NZB.
     Restore { manifest: PathBuf, dir: PathBuf },
+    /// Rescue missing segments of one or more NZBs (or directories of NZBs) by
+    /// fetching only the articles missing on `--to` from `--from` and
+    /// re-posting them with their exact original Message-IDs.
+    Rescue {
+        /// One or more `.nzb` files or directories containing `.nzb` files.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Configured Usenet profile name to read missing articles from.
+        #[arg(long)]
+        from: String,
+        /// Configured Usenet profile name to check and re-post missing articles to.
+        #[arg(long)]
+        to: String,
+        /// Parallel NNTP connections (defaults to the smaller profile limit, max 8).
+        #[arg(long)]
+        connections: Option<usize>,
+        /// Override destination newsgroup(s) (comma-separated); defaults to the NZB's groups.
+        #[arg(long, value_delimiter = ',')]
+        group: Option<Vec<String>>,
+        /// Refuse to re-post if more than this many segments are missing (`0` = unlimited).
+        #[arg(long, default_value_t = reborn_transfer::rescue::DEFAULT_MAX_RESCUE_SEGMENTS)]
+        max_segments: usize,
+        /// Only check destination and source availability; never fetch bodies or POST.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the post-upload `STAT` check on `--to` that verifies Message-ID preservation.
+        #[arg(long)]
+        no_verify: bool,
+    },
     /// Diagnose a link: resolve it with AllDebrid and stream it into memory
     /// (nothing is written to disk, nothing is posted) measuring speed,
     /// SHA-256, peak memory and HTTP Range support.
@@ -1160,6 +1189,32 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!("{name}: {status:?}");
             }
         }
+        Cmd::Rescue {
+            paths: inputs,
+            from,
+            to,
+            connections,
+            group,
+            max_segments,
+            dry_run,
+            no_verify,
+        } => {
+            let ctx = WorkerContext::open(paths, config, secrets).map_err(e2s)?;
+            run_rescue(
+                &ctx,
+                RescueArgs {
+                    inputs,
+                    from,
+                    to,
+                    connections,
+                    group,
+                    max_segments,
+                    dry_run,
+                    no_verify,
+                },
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -1322,6 +1377,207 @@ async fn probe(ctx: &WorkerContext, link: &str, full: bool, limit_mb: u64) -> Re
                 Err(e) => println!("    range resume: error {e}"),
             }
         }
+    }
+    Ok(())
+}
+
+struct RescueArgs {
+    inputs: Vec<PathBuf>,
+    from: String,
+    to: String,
+    connections: Option<usize>,
+    group: Option<Vec<String>>,
+    max_segments: usize,
+    dry_run: bool,
+    no_verify: bool,
+}
+
+fn collect_nzb_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for p in inputs {
+        if p.is_dir() {
+            let mut dir_entries = Vec::new();
+            let rd = std::fs::read_dir(p)
+                .map_err(|e| format!("cannot read directory {}: {e}", p.display()))?;
+            for entry in rd {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("nzb"))
+                {
+                    dir_entries.push(path);
+                }
+            }
+            dir_entries.sort();
+            out.extend(dir_entries);
+        } else {
+            out.push(p.clone());
+        }
+    }
+    if out.is_empty() {
+        return Err("no .nzb files found in the given path(s)".into());
+    }
+    Ok(out)
+}
+
+async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String> {
+    let find_profile = |name: &str| -> Result<&UsenetProfile, String> {
+        ctx.config
+            .usenet_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| {
+                let names: Vec<&str> = ctx
+                    .config
+                    .usenet_profiles
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect();
+                if names.is_empty() {
+                    format!(
+                        "Usenet profile '{name}' not found (no profiles configured; run `reborn setup usenet`)"
+                    )
+                } else {
+                    format!(
+                        "Usenet profile '{name}' not found (available: {})",
+                        names.join(", ")
+                    )
+                }
+            })
+    };
+    let from_profile = find_profile(&args.from)?;
+    let to_profile = find_profile(&args.to)?;
+    if from_profile.same_account(to_profile) {
+        return Err("`--from` and `--to` point to the same Usenet account".into());
+    }
+    let e2s = |e: reborn_worker::WorkerError| e.to_string();
+    let source_nntp = ctx.nntp_config(from_profile).map_err(e2s)?;
+    let target_nntp = ctx.nntp_config(to_profile).map_err(e2s)?;
+    let max_allowed = from_profile.connections().min(to_profile.connections());
+    let connections = args
+        .connections
+        .map(|c| c.max(1))
+        .unwrap_or_else(|| max_allowed.clamp(1, 8));
+    let nzb_paths = collect_nzb_paths(&args.inputs)?;
+    let rescue_cfg = reborn_transfer::rescue::RescueConfig {
+        connections,
+        dry_run: args.dry_run,
+        newsgroups: args.group,
+        max_segments: (args.max_segments > 0).then_some(args.max_segments),
+        verify_after_post: !args.no_verify,
+        ..Default::default()
+    };
+    let cancel = ctrl_c_token();
+
+    let mut total_complete = 0usize;
+    let mut total_incomplete = 0usize;
+    let mut total_posted = 0usize;
+    let mut total_verified = 0usize;
+    let mut total_bytes = 0u64;
+    let mut any_id_not_preserved = false;
+
+    for path in &nzb_paths {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let nzb = reborn_nzb::Nzb::parse(&bytes)
+            .map_err(|e| format!("invalid NZB {}: {e}", path.display()))?;
+        match reborn_transfer::rescue::rescue_nzb(
+            &nzb,
+            &source_nntp,
+            &target_nntp,
+            &rescue_cfg,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(o) => {
+                total_posted += o.posted;
+                total_verified += o.verified_on_target;
+                total_bytes += o.bytes_transferred;
+                if o.message_id_not_preserved > 0 {
+                    any_id_not_preserved = true;
+                }
+                if o.missing_on_target == 0 {
+                    total_complete += 1;
+                    println!(
+                        "✓ {}  already complete ({}/{} segments)",
+                        path.display(),
+                        o.already_present,
+                        o.total_segments
+                    );
+                } else if o.dry_run {
+                    total_incomplete += 1;
+                    println!(
+                        "• {}  missing {}/{} on '{}' (found {} on '{}', {} missing on both)",
+                        path.display(),
+                        o.missing_on_target,
+                        o.total_segments,
+                        args.to,
+                        o.found_on_source,
+                        args.from,
+                        o.missing_on_source
+                    );
+                } else if o.is_complete() {
+                    total_complete += 1;
+                    let verify_note = if o.verify_after_post {
+                        format!("verified={}", o.verified_on_target)
+                    } else {
+                        "verified=skipped".into()
+                    };
+                    println!(
+                        "✓ {}  rescued {}/{} missing segments ({}, {verify_note})",
+                        path.display(),
+                        o.posted,
+                        o.missing_on_target,
+                        ByteSize(o.bytes_transferred),
+                    );
+                } else {
+                    total_incomplete += 1;
+                    println!(
+                        "⚠ {}  missing={} posted={} verified={} id_not_preserved={} missing_on_source={} failed={}",
+                        path.display(),
+                        o.missing_on_target,
+                        o.posted,
+                        o.verified_on_target,
+                        o.message_id_not_preserved,
+                        o.missing_on_source,
+                        o.failed
+                    );
+                }
+            }
+            Err(reborn_transfer::rescue::RescueError::TooManyMissing { missing, limit }) => {
+                total_incomplete += 1;
+                println!(
+                    "⚠ {}  skipped: {missing} missing segments exceeds --max-segments {limit}",
+                    path.display()
+                );
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    if nzb_paths.len() > 1 {
+        println!(
+            "Summary: {} NZB(s) — {} complete, {} incomplete · {} segments posted ({} verified, {})",
+            nzb_paths.len(),
+            total_complete,
+            total_incomplete,
+            total_posted,
+            total_verified,
+            ByteSize(total_bytes)
+        );
+    }
+    if any_id_not_preserved {
+        eprintln!(
+            "warning: '{}' accepted POST (240) but did not serve the original Message-ID on STAT; \
+             this provider may rewrite Message-IDs on POST — try another posting backbone that preserves them.",
+            args.to
+        );
     }
     Ok(())
 }

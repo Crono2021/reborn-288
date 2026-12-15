@@ -11,6 +11,7 @@ pub mod job;
 pub mod limiter;
 pub mod naming;
 pub mod pool;
+pub mod rescue;
 pub mod restore;
 pub mod split;
 pub mod verify;
