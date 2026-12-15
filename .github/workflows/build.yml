@@ -1,147 +1,20 @@
-# Builds, verifies, and assembles complete release artifacts for Linux (x64,
-# ARM64), Windows (x64), and macOS (Apple Silicon, Intel cross-compiled).
-#
-# - Manual runs (workflow_dispatch) validate every target and upload the full
-#   14-file `release-bundle` artifact without publishing a GitHub Release.
-# - Tag pushes (v*) also verify that the tag matches the compiled version and
-#   publish the GitHub Release only after every platform and integrity check
-#   passes.
+# One-off build for v0.1.33 while macOS ARM runners are unavailable.
 name: Build artifacts
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read
 
 jobs:
-  cli:
-    name: CLI (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      # The CLI embeds the desktop UI. The coordinator is built and released
-      # from its own repository (Reborn288/reborn-coordinator), Linux only.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile --filter @reborn/desktop...
-      - run: pnpm --filter @reborn/desktop build
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Build
-        shell: bash
-        env:
-          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
-        run: |
-          set -euo pipefail
-          pubkey_trimmed="${REBORN_UPDATE_PUBKEY:-}"
-          pubkey_trimmed="${pubkey_trimmed//[[:space:]]/}"
-          if [ -z "$pubkey_trimmed" ]; then
-            unset REBORN_UPDATE_PUBKEY
-          fi
-          for t in ${{ matrix.target }}; do
-            rustup target add "$t"
-            cargo build --release --locked --target "$t" -p reborn-cli --features reborn-cli/web
-          done
-      - name: Package with checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          for t in ${{ matrix.target }}; do
-            mkdir -p "dist/$t"
-            for b in reborn; do
-              f=target/$t/release/$b; [ -f "$f.exe" ] && f="$f.exe"
-              cp "$f" "dist/$t/"
-            done
-            # Written outside the folder so it does not list itself.
-            (cd "dist/$t" && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *) > ../SHA256SUMS.tmp)
-            mv dist/SHA256SUMS.tmp "dist/$t/SHA256SUMS"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: reborn-${{ matrix.target }}
-          path: dist/${{ matrix.target }}/
-          if-no-files-found: error
-
-  desktop:
-    name: Desktop app (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { platform: ubuntu-22.04, stage_platform: linux-x64, args: "" }
-          - { platform: ubuntu-24.04-arm, stage_platform: linux-arm64, args: "" }
-          - { platform: windows-latest, stage_platform: windows-x64, args: "" }
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Linux system libraries
-        if: startsWith(matrix.platform, 'ubuntu')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev squashfs-tools
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: rustup show
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
-          key: ${{ matrix.platform }}
-      # libmediainfo 22.12 for the media renamer, bundled with the app
-      # (pinned SHA-256; see scripts/fetch-mediainfo.sh).
-      - name: Fetch libmediainfo
-        shell: bash
-        run: bash scripts/fetch-mediainfo.sh auto
-      # Builds installers (NSIS, AppImage, DEB).
-      - name: Build Tauri bundle
-        shell: bash
-        env:
-          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
-        run: |
-          set -euo pipefail
-          pubkey_trimmed="${REBORN_UPDATE_PUBKEY:-}"
-          pubkey_trimmed="${pubkey_trimmed//[[:space:]]/}"
-          if [ -z "$pubkey_trimmed" ]; then
-            unset REBORN_UPDATE_PUBKEY
-          fi
-          pnpm --filter @reborn/desktop tauri build --config src-tauri/tauri.mediainfo.conf.json ${{ matrix.args }}
-      - name: Verify and stage installers
-        shell: bash
-        run: |
-          set -euo pipefail
-          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/assemble-release.py stage-desktop \
-            --bundle-dir apps/desktop/src-tauri/target/release/bundle \
-            --platform "${{ matrix.stage_platform }}" \
-            --output-dir dist/desktop
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.platform }}
-          path: dist/desktop/
-          if-no-files-found: error
-
   macos:
     name: macOS (arm64 + x64 CLI & desktop)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.1.33
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -167,10 +40,15 @@ jobs:
 
   release-manifest:
     name: Assemble & verify release bundle
-    needs: [cli, desktop, macos]
+    needs: [macos]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.1.33
       - name: Install SquashFS inspection tools
         run: |
           sudo apt-get update
@@ -178,14 +56,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reborn-*
+          path: artifacts
+          run-id: 49523829776
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: artifacts
+          run-id: 49523829776
+          github-token: ${{ github.token }}
       - name: Assemble release assets, latest.json, and SHA256SUMS.txt
         shell: bash
         env:
           REBORN_SIGNING_KEY: ${{ secrets.REBORN_SIGNING_KEY }}
           REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
           GITHUB_REPO: ${{ github.repository }}
-          GITHUB_REF_FULL: ${{ github.ref }}
-          GITHUB_REF_SHORT: ${{ github.ref_name }}
+          GITHUB_REF_FULL: refs/tags/v0.1.33
+          GITHUB_REF_SHORT: v0.1.33
         run: |
           set -euo pipefail
           python3 scripts/assemble-release.py assemble \
@@ -199,29 +89,3 @@ jobs:
           name: release-bundle
           path: release/
           if-no-files-found: error
-
-  publish:
-    name: Publish GitHub Release on tag
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [release-manifest]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-bundle
-          path: release
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          test -s release/latest.json
-          test -s release/SHA256SUMS.txt
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPO}" --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPO}" --generate-notes
-          fi
