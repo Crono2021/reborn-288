@@ -38,6 +38,11 @@ pub enum SecretError {
 pub trait SecretStore: Send + Sync {
     fn get(&self, name: &str) -> Result<Option<Secret>, SecretError>;
     fn set(&self, name: &str, value: &Secret) -> Result<(), SecretError>;
+    /// Stores per-job material in the keyring when available, otherwise in
+    /// process memory. The default preserves existing store behavior.
+    fn set_job_secret(&self, name: &str, value: &Secret) -> Result<(), SecretError> {
+        self.set(name, value)
+    }
     fn delete(&self, name: &str) -> Result<(), SecretError>;
     fn describe(&self) -> &'static str;
 }
@@ -217,6 +222,12 @@ impl SecretStore for LayeredStore {
             None => Err(SecretError::Unavailable("no keyring on this system".into())),
         }
     }
+    fn set_job_secret(&self, name: &str, value: &Secret) -> Result<(), SecretError> {
+        match &self.keyring {
+            Some(k) => k.set(name, value),
+            None => self.session.set(name, value),
+        }
+    }
     fn delete(&self, name: &str) -> Result<(), SecretError> {
         self.session.delete(name)?;
         match &self.keyring {
@@ -283,5 +294,11 @@ mod tests {
         ));
         l.session.set("a.b", &Secret::new("v")).unwrap();
         assert_eq!(l.get("a.b").unwrap().unwrap().expose(), "v");
+        l.set_job_secret("direct.mock", &Secret::new("url"))
+            .unwrap();
+        assert_eq!(
+            l.session.get("direct.mock").unwrap().unwrap().expose(),
+            "url"
+        );
     }
 }

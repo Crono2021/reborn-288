@@ -6,7 +6,7 @@
 //! The files are identified with the renamer commands on the `upload`
 //! scope; these commands start, list, cancel, dismiss and retrieve in-memory NZBs.
 //!
-//! Besides local files, an item may come from an AllDebrid link or an NZB
+//! Besides local files, an item may come from a direct or AllDebrid link or an NZB
 //! (`up_add_link`, `up_add_nzb`): its files are streamed to Usenet like
 //! «Colaborar» jobs, never downloaded to disk.
 
@@ -77,6 +77,8 @@ pub struct AddReport {
     locked: usize,
     /// Files left out because they are not video (a disc image…): names.
     skipped: Vec<String>,
+    /// Archive sets that need additional volumes.
+    incomplete: Vec<String>,
     state: Snapshot,
 }
 
@@ -86,6 +88,7 @@ struct Added {
     archives: usize,
     locked: usize,
     skipped: Vec<String>,
+    incomplete: Vec<String>,
 }
 
 impl Added {
@@ -95,6 +98,7 @@ impl Added {
             archives: self.archives,
             locked: self.locked,
             skipped: self.skipped,
+            incomplete: self.incomplete,
             state: st.snapshot_of(SCOPE).await?,
         })
     }
@@ -109,6 +113,13 @@ async fn add_listing(
     let session = Arc::clone(st.session(SCOPE)?);
     into.archives += listing.archives;
     into.locked += listing.locked;
+    for name in &listing.incomplete {
+        if into.incomplete.len() < reborn_worker::local_remote::MAX_INCOMPLETE_NAMES
+            && !into.incomplete.contains(name)
+        {
+            into.incomplete.push(name.clone());
+        }
+    }
     for name in &listing.skipped {
         if into.skipped.len() < reborn_worker::local_remote::MAX_SKIPPED_NAMES
             && !into.skipped.contains(name)
@@ -128,8 +139,8 @@ fn password_of(password: Option<String>) -> Option<String> {
     password.filter(|p| !p.is_empty())
 }
 
-/// Adds the videos of an AllDebrid link to the «Subir» list (their headers
-/// are read in streaming; nothing is downloaded to disk).
+/// Adds the videos from one or more direct or AllDebrid links to the «Subir» list.
+/// The headers are read in streaming.
 #[tauri::command]
 pub async fn up_add_link(
     app: State<'_, Arc<LocalService>>,
@@ -137,11 +148,14 @@ pub async fn up_add_link(
     link: String,
     mode: ScanMode,
     password: Option<String>,
+    direct: Option<bool>,
 ) -> Res<AddReport> {
     let password = password_of(password);
-    let listing = app
-        .list_remote_link(link.trim(), password.as_deref())
-        .await?;
+    let listing = if direct.unwrap_or(false) {
+        app.list_remote_direct(&link, password.as_deref()).await?
+    } else {
+        app.list_remote_link(&link, password.as_deref()).await?
+    };
     let mut added = Added::default();
     add_listing(&st, listing, mode, &mut added).await?;
     added.report(&st).await

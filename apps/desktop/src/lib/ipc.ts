@@ -357,7 +357,7 @@ export interface FileMove {
 }
 /** Where a «Subir» item is streamed from (absent = files on this computer;
  * `disk` = read from inside archives on this computer). */
-export type RemoteOrigin = "alldebrid" | "nzb" | "disk";
+export type RemoteOrigin = "alldebrid" | "direct" | "nzb" | "disk";
 /** A file read from inside a `.rar` set (`rar`) or joined from `.001`… pieces (`split`). */
 export type ArchiveKind = "rar" | "split";
 export interface RenameItem {
@@ -483,6 +483,8 @@ export interface RemoteAddReport {
   locked?: number;
   /** Files left out because they are not video (a disc image…): names. */
   skipped?: string[];
+  /** Incomplete multi-volume sets, reported by archive name. */
+  incomplete?: string[];
   state: RenamerState;
 }
 export const uploads = {
@@ -494,8 +496,8 @@ export const uploads = {
   /** Queues a finished upload again from scratch (new articles, no checkpoints); returns the new id. */
   fresh: (id: string) => call<string>("up_fresh", { id }),
   nzb: (id: string) => call<string | null>("up_nzb", { id }),
-  /** Adds the videos of an AllDebrid link (streamed, never downloaded to disk). */
-  addLink: (link: string, mode: ScanMode, password?: string) => call<RemoteAddReport>("up_add_link", { link, mode, password: password ?? null }),
+  /** Adds videos from AllDebrid or direct HTTPS files (streamed, never saved to disk). */
+  addLink: (link: string, mode: ScanMode, password?: string, direct = false) => call<RemoteAddReport>("up_add_link", { link, mode, password: password ?? null, direct }),
   /** Adds the videos of NZB files (downloaded from Usenet while uploading). */
   addNzb: (paths: string[], mode: ScanMode) => call<RemoteAddReport>("up_add_nzb", { paths, mode }),
   /** Adds the videos inside archives (.rar sets, .001 splits) under files or folders, read without extracting. */

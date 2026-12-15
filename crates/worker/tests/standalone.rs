@@ -924,6 +924,250 @@ async fn remote_link_files_are_streamed_with_normalized_names() {
     assert_eq!(err.to_string(), "remote_file_missing");
 }
 
+/// Separate hoster links can supply the volumes of one RAR set.
+#[tokio::test]
+async fn remote_hoster_links_are_uploaded_as_one_rar_set() {
+    use reborn_rar::writer::{Entry, rar5};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    let video = synthetic::bytes(17, 0, 470_003);
+    let volumes = rar5(
+        &[Entry {
+            name: "Travel.2005.mkv",
+            data: &video,
+        }],
+        160_000,
+        None,
+        0,
+    );
+    assert_eq!(volumes.len(), 3);
+    let links: Vec<_> = volumes
+        .into_iter()
+        .enumerate()
+        .map(|(i, data)| {
+            let size = data.len() as u64;
+            let url = e
+                .origin
+                .add(&format!("part{i}"), FileSpec::from_bytes(data));
+            let link = format!("https://hoster.example/?volume-{i}");
+            e.ad.add_link(
+                &link,
+                MockLink {
+                    filename: format!("Travel.Part{}.rar", i + 1),
+                    size,
+                    download_urls: vec![url],
+                    delayed_polls: 0,
+                    error: None,
+                },
+            );
+            link
+        })
+        .collect();
+
+    // Both a missing last volume (found in the RAR) and a gap in the names
+    // should be reported as missing volumes.
+    for input in [links[0].clone(), format!("{}\n{}", links[0], links[2])] {
+        let listing = e.ctx.list_remote_link(&input, None).await.unwrap();
+        assert!(listing.files.is_empty());
+        assert_eq!((listing.archives, listing.locked), (0, 0));
+        assert_eq!(listing.incomplete.len(), 1);
+        assert!(listing.incomplete[0].starts_with("Travel"));
+    }
+
+    let pasted = format!("{}\r\n{}\n{}  {}", links[2], links[0], links[1], links[0]);
+    let listing = e.ctx.list_remote_link(&pasted, None).await.unwrap();
+    assert!(listing.incomplete.is_empty());
+    assert_eq!((listing.archives, listing.locked), (0, 0));
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    assert_eq!(file.name, "Travel.2005.mkv");
+    assert_eq!(file.size, video.len() as u64);
+    assert_eq!(file.archive.as_ref().unwrap().volumes.len(), links.len());
+    assert_eq!(
+        e.ctx
+            .list_remote_link(&links.join("\n"), None)
+            .await
+            .unwrap()
+            .origin
+            .key(),
+        listing.origin.key()
+    );
+
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: file.name.clone(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin),
+    };
+    // Upload uses the persisted origin and its own resolution of the links.
+    let job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.files[0].sha256, synthetic::sha256_hex(17, 470_003));
+}
+
+#[tokio::test]
+async fn remote_direct_file_is_uploaded_without_alldebrid_or_ranges() {
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    e.ctx.secrets.delete(names::ALLDEBRID_API_KEY).unwrap();
+    let name = "Travel (2005).mkv";
+    let size = 340_003;
+    let mut spec = FileSpec::new(size, 23);
+    spec.range_support = false;
+    spec.content_disposition = Some(format!("attachment; filename=\"{name}\""));
+    let url = e.origin.add("download", spec);
+    let link = format!("{url}?token=mock-signed-download");
+    let listing = e.ctx.list_remote_direct(&link, None).await.unwrap();
+    assert_eq!(listing.origin.kind(), "direct");
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    assert_eq!(file.name, name);
+    assert_eq!(file.size, size);
+
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: name.into(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin),
+    };
+    let job_json = serde_json::to_string(&job).unwrap();
+    assert!(!job_json.contains(&url));
+    assert!(!job_json.contains("mock-signed-download"));
+    let job = serde_json::from_str(&job_json).unwrap();
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    let expected = synthetic::sha256_hex(23, size);
+    assert_eq!(manifest.files[0].sha256, expected);
+    let nzb = Nzb::parse(done.nzb_xml.as_bytes()).unwrap();
+    let nntp = e.ctx.nntp_config(e.ctx.profile().unwrap()).unwrap();
+    let downloaded = reborn_transfer::verify::download_file(&nntp, &nzb.files[0], None)
+        .await
+        .unwrap();
+    assert_eq!(downloaded.sha256, expected);
+    assert_eq!(e.ad.unlock_count(&link), 0);
+}
+
+#[tokio::test]
+async fn remote_direct_rejects_html_and_respects_the_network_policy() {
+    let mut e = env(Default::default()).await;
+    let mut spec = FileSpec::from_bytes(b"<html>file landing page</html>".as_slice());
+    spec.content_type = "text/html";
+    let url = e.origin.add("page", spec);
+    let result = e.ctx.list_remote_direct(&url, None).await.unwrap_err();
+    assert_eq!(result.to_string(), "direct_link_not_file");
+
+    e.ctx.overrides.policy = NetPolicy::STRICT;
+    let result = e
+        .ctx
+        .list_remote_direct("https://127.0.0.1/download.mkv", None)
+        .await
+        .unwrap_err();
+    assert_eq!(result.to_string(), "direct_link_invalid");
+    assert_eq!(e.nntp.article_count(), 0);
+}
+
+#[tokio::test]
+async fn remote_direct_rar_volumes_are_streamed_as_one_file() {
+    use reborn_rar::writer::{Entry, rar5};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    e.ctx.secrets.delete(names::ALLDEBRID_API_KEY).unwrap();
+    let size = 310_003;
+    let video = synthetic::bytes(24, 0, size);
+    let links: Vec<_> = rar5(
+        &[Entry {
+            name: "Travel (2005).mkv",
+            data: &video,
+        }],
+        160_000,
+        None,
+        0,
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(i, data)| {
+        let name = format!("Travel.part{}.rar", i + 1);
+        e.origin.add(&name, FileSpec::from_bytes(data))
+    })
+    .collect();
+
+    let first = e.ctx.list_remote_direct(&links[0], None).await.unwrap();
+    assert_eq!(first.incomplete, ["Travel.part1.rar"]);
+    assert!(first.files.is_empty());
+
+    e.origin
+        .update("Travel.part1.rar", |spec| spec.range_support = false);
+    let result = e.ctx.list_remote_direct(&links[0], None).await.unwrap_err();
+    assert_eq!(result.to_string(), "direct_ranges_required");
+    e.origin
+        .update("Travel.part1.rar", |spec| spec.range_support = true);
+
+    let listing = e
+        .ctx
+        .list_remote_direct(&links.join("\n"), None)
+        .await
+        .unwrap();
+    assert!(listing.incomplete.is_empty());
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    assert_eq!(file.archive.as_ref().unwrap().volumes.len(), links.len());
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: file.name.clone(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin),
+    };
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest.files[0].sha256,
+        synthetic::sha256_hex(24, size as u64)
+    );
+}
+
 /// «Subir» from an NZB: its articles are downloaded from the Usenet account
 /// and posted again with new names; nothing touches the disk.
 #[tokio::test]

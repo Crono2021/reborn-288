@@ -27,8 +27,11 @@ pub struct FileSpec {
     pub throttle_bps: u64,
     /// `Content-Disposition` header value to send, if any.
     pub content_disposition: Option<String>,
+    /// Media type advertised by the origin.
+    pub content_type: &'static str,
     /// Require this exact `User-Agent` when serving the file.
     pub expected_user_agent: Option<&'static str>,
+    data: Option<Bytes>,
 }
 
 impl FileSpec {
@@ -42,7 +45,20 @@ impl FileSpec {
             failures_remaining: 0,
             throttle_bps: 0,
             content_disposition: None,
+            content_type: "application/octet-stream",
             expected_user_agent: None,
+            data: None,
+        }
+    }
+
+    /// Serve an in-memory fixture, with the same range handling as a synthetic file.
+    pub fn from_bytes(data: impl Into<Bytes>) -> Self {
+        let data = data.into();
+        let size = data.len() as u64;
+        Self {
+            etag: None,
+            data: Some(data),
+            ..Self::new(size, 0)
         }
     }
 }
@@ -157,9 +173,10 @@ async fn serve(
         .then_some(spec.fail_after_bytes)
         .flatten();
     let st2 = Arc::clone(&st);
-    let (seed, throttle_bps) = (spec.seed, spec.throttle_bps);
+    let (seed, throttle_bps, data) = (spec.seed, spec.throttle_bps, spec.data);
     let stream = futures::stream::unfold(start, move |pos| {
         let st = Arc::clone(&st2);
+        let data = data.clone();
         async move {
             if pos >= end {
                 return None;
@@ -179,13 +196,12 @@ async fn serve(
                 ))
                 .await;
             }
-            let mut buf = vec![0u8; n];
-            synthetic::fill(seed, pos, &mut buf);
+            let chunk = match data {
+                Some(data) => data.slice(pos as usize..pos as usize + n),
+                None => Bytes::from(synthetic::bytes(seed, pos, n)),
+            };
             st.bytes_served.fetch_add(n as u64, Ordering::Relaxed);
-            Some((
-                Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                pos + n as u64,
-            ))
+            Some((Ok::<Bytes, std::io::Error>(chunk), pos + n as u64))
         }
     });
     let mut resp = Response::new(Body::from_stream(stream));
@@ -194,7 +210,7 @@ async fn serve(
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
+        HeaderValue::from_static(spec.content_type),
     );
     if spec.range_support {
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));

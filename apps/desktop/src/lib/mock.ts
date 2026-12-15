@@ -14,7 +14,7 @@ export function installMocks() {
   const forced = q.get("state");
   let joined = !q.has("setup");
   let coordUrl = "https://coord.example";
-  let sourceOk = joined;
+  let sourceOk = joined && !q.has("direct");
   let destOk = joined;
   let paused = forced === "paused";
   let running = forced !== "stopped" && forced !== "problem";
@@ -326,11 +326,26 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
       // "pw"); "7z" only an archive that cannot be read; "bad" is not supported
       case "up_add_link": {
         const link = String(a.link);
-        if (link.includes("bad")) throw "unsupported_link";
+        const origin = a.direct ? "direct" : "alldebrid";
+        if (a.direct) {
+          if (/direct-invalid/i.test(link)) throw "direct_link_invalid";
+          if (/direct-page/i.test(link)) throw "direct_link_not_file";
+          if (/direct-size/i.test(link)) throw "direct_size_unknown";
+          if (/direct-missing/i.test(link)) throw "direct_link_missing";
+          if (/direct-ranges/i.test(link)) throw "direct_ranges_required";
+        }
+        if (link.includes("bad")) throw a.direct ? "direct_link_invalid" : "unsupported_link";
+        // Scenario for the manual-upload UI: first link alone reports a
+        // missing RAR volume; adding both fictional links completes the set.
+        if (link.includes("mock-incomplete-part1")) {
+          const complete = link.includes("mock-incomplete-part2");
+          const result = mr("mock_add_remote", { origin, archive: "rar", archives: 0, none: !complete }) as { state: unknown; added: number; archives: number; locked?: number };
+          return new Promise((ok) => setTimeout(() => ok(complete ? result : { ...result, incomplete: ["Viaje por el Caribe.part1.rar"] }), 900));
+        }
         const lockedOut = link.includes("lock") && a.password !== "pw";
-        const archive = link.includes("rar") || link.includes("lock") ? "rar" : undefined;
+        const archive = a.direct && link.includes(".001") ? "split" : /rar|lock/i.test(link) ? "rar" : undefined;
         const none = lockedOut || link.includes("7z");
-        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "alldebrid", archive, archives: link.includes("7z") ? 1 : 0, locked: lockedOut ? 1 : 0, none })), 900));
+        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin, archive, archives: link.includes("7z") ? 1 : 0, locked: lockedOut ? 1 : 0, none })), 900));
       }
       // like the real NZBs with a password: RAR volumes opened with it
       // one named "COMPLETE" is a full disc: only an .iso inside

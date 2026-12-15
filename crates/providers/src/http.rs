@@ -7,8 +7,8 @@ use futures::StreamExt;
 use reborn_core::Secret;
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
-    RETRY_AFTER,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +32,7 @@ pub struct HttpByteSource {
     client: reqwest::Client,
     url: Secret,
     policy: NetPolicy,
+    file_responses_only: bool,
 }
 
 impl HttpByteSource {
@@ -46,7 +47,15 @@ impl HttpByteSource {
             client,
             url,
             policy,
+            file_responses_only: false,
         }
+    }
+
+    /// Reject successful responses advertised as HTML, for callers that require
+    /// a direct file URL. The default source continues to accept any byte stream.
+    pub fn with_file_responses_only(mut self) -> Self {
+        self.file_responses_only = true;
+        self
     }
 
     async fn open_inner(
@@ -128,6 +137,13 @@ impl HttpByteSource {
             }
             s => return Err(SourceError::Unexpected(format!("HTTP {}", s.as_u16()))),
         };
+        if self.file_responses_only
+            && h.get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(is_html_content_type)
+        {
+            return Err(SourceError::Unsupported("direct_link_not_file".into()));
+        }
         let name_hints = NameHints {
             content_disposition: h
                 .get(CONTENT_DISPOSITION)
@@ -143,6 +159,12 @@ impl HttpByteSource {
             name_hints,
         })
     }
+}
+
+fn is_html_content_type(value: &str) -> bool {
+    let media_type = value.split(';').next().unwrap_or_default().trim();
+    media_type.eq_ignore_ascii_case("text/html")
+        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
 fn header_str(h: &reqwest::header::HeaderMap, k: reqwest::header::HeaderName) -> Option<String> {
@@ -409,6 +431,25 @@ mod tests {
         let o = HttpOrigin::start().await;
         let src = local(o.url("missing"));
         assert!(matches!(src.open(0).await, Err(SourceError::Expired)));
+    }
+
+    #[tokio::test]
+    async fn direct_file_mode_rejects_html_but_default_remains_a_byte_source() {
+        let origin = HttpOrigin::start().await;
+        let body = b"<html>login</html>";
+        let mut spec = FileSpec::from_bytes(body.as_slice());
+        spec.content_type = "Text/HTML; charset=utf-8";
+        let url = origin.add("download", spec);
+
+        // Existing callers retain the original behavior and can stream any bytes.
+        let ordinary = local(url.clone()).open(0).await.unwrap();
+        assert_eq!(read_all(ordinary).await, body);
+
+        let direct = local(url).with_file_responses_only();
+        assert!(matches!(
+            direct.open_range(0, 1).await,
+            Err(SourceError::Unsupported(reason)) if reason == "direct_link_not_file"
+        ));
     }
 
     #[test]

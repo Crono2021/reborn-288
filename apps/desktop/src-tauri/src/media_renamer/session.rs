@@ -2435,6 +2435,7 @@ mod tests {
             ],
             locked: 0,
             skipped: Vec::new(),
+            incomplete: Vec::new(),
             archives: 2,
         };
         let mut s = Session::for_upload();

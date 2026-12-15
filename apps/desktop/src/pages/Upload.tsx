@@ -4,7 +4,7 @@
 // names, sanitized containers, PAR2); the private manifest stays in the
 // output folder. The NZB stays in memory and can be copied if not delivered.
 // When joined, supported metadata is shared after duplicate checking.
-// Items may also come from an AllDebrid link or an NZB: their files are
+// Items may also come from a direct link, AllDebrid or an NZB. Their files are
 // streamed to Usenet while uploading, never downloaded to disk.
 import { AlertTriangle, Archive, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, Hand, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -32,7 +32,7 @@ const uploadTone: Record<LocalUploadState, string> = {
 
 const isNzb = (p: string) => /\.nzb$/i.test(p);
 
-/** Where an item or upload is streamed from (AllDebrid or NZB). Archives on
+/** Where an item or upload is streamed from. Archives on
  * this computer show only their {@link ArchiveBadge}. */
 function OriginBadge({ origin }: { origin: RemoteOrigin }) {
   const { t } = useTranslation();
@@ -78,9 +78,12 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   const [accounts, setAccounts] = useState<UsenetProfile[]>([]);
   // "" = every upload account (like Collaborate)
   const [account, setAccount] = useState<string>(() => localStorage.getItem(ACCOUNT_KEY) ?? "");
-  // AllDebrid link being typed (the field shows while `linkOpen`)
+  // Links being typed (the field shows while `linkOpen`)
   const [linkOpen, setLinkOpen] = useState(false);
   const [link, setLink] = useState("");
+  const hasAllDebrid = ov.alldebrid_configured ?? ov.upload_from_link ?? false;
+  const [preferDirect, setPreferDirect] = useState(false);
+  const directLink = !hasAllDebrid || preferDirect;
   // encrypted archives waiting for their password
   const [locked, setLocked] = useState<Locked | null>(null);
   const [password, setPassword] = useState("");
@@ -208,18 +211,21 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
       const lockedCount = r.locked ?? 0;
       setLocked(lockedCount && opts.retry ? { label, count: lockedCount, retry: opts.retry } : null);
       const skipped = r.skipped ?? [];
-      if (opts.quiet && !r.added && !r.archives && !lockedCount && !skipped.length) return false;
+      const incomplete = r.incomplete ?? [];
+      const hasWarnings = r.archives || lockedCount || skipped.length || incomplete.length;
+      if (opts.quiet && !r.added && !hasWarnings) return false;
       const text = [r.added ? t("upload.remote.added", { n: r.added }) : t("upload.remote.nothing")];
       if (r.archives) text.push(t("upload.remote.archives", { n: r.archives }));
       if (lockedCount) text.push(t(opts.retry ? "upload.remote.lockedAsk" : "upload.remote.locked", { n: lockedCount }));
       if (skipped.length) text.push(t("upload.remote.skipped", { n: skipped.length, names: skipped.join(", ") }));
-      setMessage({ tone: !r.added ? "bad" : r.archives || lockedCount || skipped.length ? "info" : "good", text: text.join(" ") });
+      if (incomplete.length) text.push(t(label === "link" ? "upload.remote.incompleteLink" : "upload.remote.incomplete", { names: incomplete.join(", ") }));
+      setMessage({ tone: !r.added ? "bad" : hasWarnings ? "info" : "good", text: text.join(" ") });
       const ids = r.state.items.filter((i) => !i.chosen).map((i) => i.id);
       if (r.added && ids.length && (r.state.keys.tmdb || r.state.keys.tvdb)) {
         setBusy("identify");
         setSt(await api.identify(ids));
       }
-      return r.added > 0;
+      return r.added > 0 && !incomplete.length;
     } catch (e) {
       // an unknown error (AllDebrid, Usenet) is shown as it came
       const raw = errorText(e);
@@ -233,8 +239,9 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
 
   async function submitLink() {
     const value = link.trim();
-    if (!value) return;
-    if (await addRemote("link", () => uploads.addLink(value, mode), { retry: (pw) => uploads.addLink(value, mode, pw) })) {
+    if (busy || !value) return;
+    const direct = directLink;
+    if (await addRemote("link", () => uploads.addLink(value, mode, undefined, direct), { retry: (pw) => uploads.addLink(value, mode, pw, direct) })) {
       setLink("");
       setLinkOpen(false);
     }
@@ -334,11 +341,9 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         <Button variant="secondary" icon={<FolderPlus size={16} />} disabled={!!busy} onClick={() => add(true)}>
           {t("renamer.addFolder")}
         </Button>
-        {ov.upload_from_link && (
-          <Button variant="secondary" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy} aria-expanded={linkOpen} onClick={() => setLinkOpen((o) => !o)}>
-            {t("upload.remote.addLink")}
-          </Button>
-        )}
+        <Button variant="secondary" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy} aria-expanded={linkOpen} onClick={() => setLinkOpen((o) => !o)}>
+          {t("upload.remote.addLink")}
+        </Button>
         {ov.upload_from_nzb && (
           <Button variant="secondary" icon={<Newspaper size={16} />} loading={busy === "nzb"} disabled={!!busy} onClick={addNzbFiles}>
             {t("upload.remote.addNzb")}
@@ -376,7 +381,7 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         </div>
       </div>
 
-      {linkOpen && ov.upload_from_link && (
+      {linkOpen && (
         <form
           className="flex flex-wrap items-end gap-2 rounded-2xl border border-line bg-card p-3 shadow-card"
           onSubmit={(e) => {
@@ -384,22 +389,39 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
             void submitLink();
           }}
         >
+          {hasAllDebrid && (
+            <label className="flex flex-col gap-1 text-[13px] text-muted">
+              {t("upload.remote.linkSource")}
+              <select value={directLink ? "direct" : "alldebrid"} disabled={!!busy} onChange={(e) => setPreferDirect(e.target.value === "direct")} className="h-10 rounded-xl border border-line bg-field px-2 text-sm text-ink focus:border-violet-500 focus:outline-none">
+                <option value="alldebrid">AllDebrid</option>
+                <option value="direct">{t("upload.remote.direct")}</option>
+              </select>
+            </label>
+          )}
           <label className="flex min-w-60 flex-1 flex-col gap-1 text-[13px] text-muted">
-            {t("upload.remote.linkLabel")}
-            <input
+            {t(directLink ? "upload.remote.directLabel" : "upload.remote.linkLabel")}
+            <textarea
               value={link}
               onChange={(e) => setLink(e.target.value)}
-              placeholder={t("upload.remote.linkPlaceholder")}
+              placeholder={t(directLink ? "upload.remote.directPlaceholder" : "upload.remote.linkPlaceholder")}
+              aria-describedby="upload-link-help"
               autoFocus
               spellCheck={false}
-              className="h-10 rounded-xl border border-line bg-field px-3 text-sm text-ink focus:border-violet-500 focus:outline-none"
+              rows={3}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
+              className="min-h-20 resize-y rounded-xl border border-line bg-field px-3 py-2 text-sm text-ink focus:border-violet-500 focus:outline-none"
             />
           </label>
           <Button type="submit" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy || !link.trim()}>
             {busy === "link" ? t("upload.remote.reading") : t("upload.remote.linkAdd")}
           </Button>
           <Button type="button" variant="ghost" aria-label={t("common.cancel")} icon={<X size={16} />} disabled={busy === "link"} onClick={() => setLinkOpen(false)} />
-          <p className="w-full text-xs text-muted">{t("upload.remote.linkHint")}</p>
+          <p id="upload-link-help" className="w-full text-xs text-muted">{t(directLink ? "upload.remote.directHint" : "upload.remote.linkHint")}</p>
         </form>
       )}
 
