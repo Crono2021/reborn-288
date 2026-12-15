@@ -75,6 +75,11 @@ Puedes inventarte uno o dejarlo vacío para salir como «Anónimo». Si usas el
 mismo apodo en varios equipos, cuentas como una sola persona. En la CLI:
 `reborn coordinator nick tu_apodo` (`--clear` para quitarlo).
 
+**Si el coordinador cambia de dirección** (Ajustes → Colaboración → «Cambiar
+dirección»): escribe la nueva y guarda. Sigues con tu token, tu apodo y tu
+historial; si una subida está en marcha, continúa. Si la dirección no acepta tu
+token (no es tu coordinador), no se cambia nada.
+
 Mientras colaboras, el **Inicio** muestra además lo que comparte el
 coordinador (si su administrador no lo ha desactivado): la velocidad de subida
 de todos juntos, lo subido en total, el progreso del catálogo y las últimas

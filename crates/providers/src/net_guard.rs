@@ -167,8 +167,29 @@ pub fn guarded_client(
     policy: NetPolicy,
     user_agent: &str,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reborn_core::tls::install_default_provider();
     let tls = reborn_core::tls::client_config(None).expect("TLS config");
+    build_guarded_client(policy, user_agent, tls)
+}
+
+/// Like [`guarded_client`], for clients that download file data: on CPUs
+/// without hardware AES it offers no TLS 1.3 AES-GCM suite (see
+/// [`reborn_core::tls::bulk_client_config`]). There is no automatic fallback
+/// here: a TLS 1.3 server without ChaCha20-Poly1305 needs
+/// `REBORN_TLS_KEEP_AES=1`.
+pub fn guarded_bulk_client(
+    policy: NetPolicy,
+    user_agent: &str,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let tls = reborn_core::tls::bulk_client_config(None).expect("TLS config");
+    build_guarded_client(policy, user_agent, tls)
+}
+
+fn build_guarded_client(
+    policy: NetPolicy,
+    user_agent: &str,
+    tls: Arc<reborn_core::tls::ClientConfig>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    reborn_core::tls::install_default_provider();
     reqwest::Client::builder()
         .user_agent(user_agent)
         .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))

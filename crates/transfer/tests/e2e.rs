@@ -660,6 +660,46 @@ async fn pause_stops_progress_and_resume_continues() {
     );
 }
 
+/// Stopping a throttled upload: posters leave on cancel while the segment
+/// queue is full, so the reader must not wait on it forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_with_throttled_upload_returns() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 8_000_000;
+    origin.add("t.bin", FileSpec::new(size, 4));
+    let limits = Arc::new(Limits::new(ByteRate::UNLIMITED, ByteRate(400_000)));
+    let e = Engine::new(
+        engine_cfg(),
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        limits,
+    )
+    .unwrap();
+    let ctl = TransferControl::new();
+    let p = Arc::new(Progress::default());
+    let (c2, p2) = (ctl.clone(), Arc::clone(&p));
+    tokio::spawn(async move {
+        while p2.segments_confirmed.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        c2.cancel();
+    });
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        transfer_job(
+            &e,
+            "j",
+            vec![input(&origin, "t.bin", size, "f1")],
+            &ctl,
+            &[p],
+        ),
+    )
+    .await
+    .expect("a cancelled transfer must return even with a full queue");
+    assert!(matches!(r, Err(TransferError::Cancelled)), "{r:?}");
+}
+
 #[tokio::test]
 async fn bad_usenet_credentials_stop_with_account_error() {
     let origin = HttpOrigin::start().await;

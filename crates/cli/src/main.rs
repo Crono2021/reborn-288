@@ -261,6 +261,9 @@ enum CoordCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Change the coordinator address (e.g. a new domain) keeping this
+    /// worker's token: it is checked against the new address first.
+    Url { url: String },
     /// Leave coordinated mode and clear any token stored in the keyring.
     Leave,
     /// Show or set the nick other collaborators see on Home (anything you
@@ -666,6 +669,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let token = prompt_secret("Enrollment token")?;
                 enroll_coordinator(&mut ctx, &secrets, &url, &name, &token, force).await?;
             }
+        }
+        Cmd::Coordinator {
+            what: CoordCmd::Url { url },
+        } => {
+            let mut ctx = WorkerContext::open(paths.clone(), config, secrets).map_err(e2s)?;
+            reborn_worker::coordinated::change_url(&mut ctx, &url)
+                .await
+                .map_err(e2s)?;
+            ctx.config
+                .save(&paths.config_file)
+                .map_err(|e| e.to_string())?;
+            println!("✓ Coordinator address changed; the worker token was kept.");
         }
         Cmd::Coordinator {
             what: CoordCmd::Leave,

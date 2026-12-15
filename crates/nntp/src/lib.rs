@@ -242,6 +242,27 @@ struct Response {
     text: String,
 }
 
+async fn tcp_connect(cfg: &NntpConfig, timeout: Duration) -> Result<TcpStream, NntpError> {
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect((cfg.host.as_str(), cfg.port)))
+        .await
+        .map_err(|_| NntpError::Timeout)??;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+async fn tls_handshake(
+    config: Arc<rustls::ClientConfig>,
+    name: rustls::pki_types::ServerName<'static>,
+    tcp: TcpStream,
+    timeout: Duration,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, NntpError> {
+    let connector = tokio_rustls::TlsConnector::from(config);
+    tokio::time::timeout(timeout, connector.connect(name, tcp))
+        .await
+        .map_err(|_| NntpError::Timeout)?
+        .map_err(|e| NntpError::Tls(e.to_string()))
+}
+
 impl NntpConnection {
     /// Connects, reads the greeting, authenticates (if credentials given)
     /// and queries CAPABILITIES.
@@ -263,29 +284,53 @@ impl NntpConnection {
             return Err(NntpError::Config("invalid host".into()));
         }
         let connect_timeout = Duration::from_secs(cfg.connect_timeout_secs.max(1));
-        let tcp = tokio::time::timeout(
-            connect_timeout,
-            TcpStream::connect((cfg.host.as_str(), cfg.port)),
-        )
-        .await
-        .map_err(|_| NntpError::Timeout)??;
-        tcp.set_nodelay(true)?;
+        let tcp = tcp_connect(cfg, connect_timeout).await?;
         let io: Box<dyn Io> = if cfg.tls {
-            let tls_cfg = reborn_core::tls::client_config(cfg.ca_pem.as_deref().map(str::as_bytes))
-                .map_err(|e| NntpError::Tls(e.to_string()))?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_cfg));
+            use reborn_core::tls;
+            let ca = cfg.ca_pem.as_deref().map(str::as_bytes);
+            let tls_cfg_err = |e: tls::TlsConfigError| NntpError::Tls(e.to_string());
             let host = cfg
                 .host
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .to_string();
+            let endpoint = format!("{host}:{}", cfg.port);
             let name = rustls::pki_types::ServerName::try_from(host)
                 .map_err(|e| NntpError::Config(format!("invalid TLS server name: {e}")))?;
-            let tls = tokio::time::timeout(connect_timeout, connector.connect(name, tcp))
-                .await
-                .map_err(|_| NntpError::Timeout)?
-                .map_err(|e| NntpError::Tls(e.to_string()))?;
-            Box::new(tls)
+            // Without hardware AES the first offer has no TLS 1.3 AES-GCM
+            // suite. A TLS 1.3 server without ChaCha20-Poly1305 rejects it
+            // instead of falling back to TLS 1.2, so a failed handshake is
+            // retried once with every suite and the host is remembered.
+            let restricted = tls::bulk_profile_active() && !tls::needs_aes(&endpoint);
+            let first_cfg = if restricted {
+                tls::bulk_client_config(ca)
+            } else {
+                tls::client_config(ca)
+            }
+            .map_err(tls_cfg_err)?;
+            match tls_handshake(first_cfg, name.clone(), tcp, connect_timeout).await {
+                Ok(tls) => Box::new(tls),
+                Err(first @ NntpError::Tls(_)) if restricted => {
+                    let tcp = tcp_connect(cfg, connect_timeout).await?;
+                    let compatible = tls::client_config(ca).map_err(tls_cfg_err)?;
+                    match tls_handshake(compatible, name, tcp, connect_timeout).await {
+                        Ok(tls) => {
+                            if tls::remember_needs_aes(&endpoint) {
+                                tracing::warn!(
+                                    host = %cfg.host,
+                                    "server rejected the TLS 1.3 offer without AES-GCM; \
+                                     using AES-GCM (software) for this host"
+                                );
+                            }
+                            Box::new(tls)
+                        }
+                        // Not a suite problem (e.g. an untrusted certificate):
+                        // report the original failure.
+                        Err(_) => return Err(first),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             if !cfg.is_loopback() {
                 tracing::warn!(host = %cfg.host, "using insecure plain-text NNTP connection (explicitly allowed)");

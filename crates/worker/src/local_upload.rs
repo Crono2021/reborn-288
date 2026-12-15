@@ -42,6 +42,11 @@ pub struct LocalFile {
     /// is (`path` is then empty and unused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteFileRef>,
+    /// MediaInfo analysis made before the upload («Subir»). Sent completed
+    /// with what the transfer reads from the container headers: each has
+    /// details the other misses (HDR10+ lives in the video stream).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_info: Option<proto::FileMediaInfo>,
 }
 
 /// What to upload: the files of one movie or episode.
@@ -567,6 +572,15 @@ async fn submit_local(
                     size: file.size,
                     sha256: file.sha256.clone(),
                     sample_hash: outcome.record.sample_hash.clone(),
+                    // MediaInfo's analysis, completed with what the
+                    // transfer read from the headers
+                    media_info: crate::coordinated::merge_media_info(
+                        job.files
+                            .iter()
+                            .find(|f| f.name == file.original_name)
+                            .and_then(|f| f.media_info.clone()),
+                        crate::coordinated::proto_media_info(outcome),
+                    ),
                 })
                 .collect(),
         },
@@ -859,7 +873,15 @@ impl LocalUploads {
                 own_pause,
             )
             .await;
+            // In Reborn now (published, or the catalog already had it): the
+            // request site closes the requests it answers.
+            let in_reborn = result.duplicate
+                || (result.result.is_ok()
+                    && matches!(result.coordinator, Some(LocalPublicationStatus::Submitted)));
             me.finish(&id, &observer, result);
+            if in_reborn && let Some(m) = &job.metadata {
+                crate::requests::report_in_background(&ctx, m);
+            }
         });
     }
 
@@ -1245,6 +1267,7 @@ mod tests {
                 source_file_id: None,
                 archive: None,
             }),
+            media_info: None,
         };
         let job = LocalJob {
             title: "Movie".into(),
@@ -1293,6 +1316,7 @@ mod tests {
                 name: "Dark (2017) S02E08.mkv".into(),
                 folder: vec!["Dark (2017)".into(), "Temporada 2".into()],
                 remote: None,
+                media_info: None,
             }],
             account: None,
             metadata: None,
@@ -1367,6 +1391,7 @@ mod persistence_tests {
                 name: "sample.mkv".into(),
                 folder: vec![],
                 remote: None,
+                media_info: None,
             }],
             account: None,
             metadata: None,

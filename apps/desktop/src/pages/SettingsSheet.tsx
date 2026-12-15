@@ -38,6 +38,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ tone: "good" | "bad" | "warn"; text: string } | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [newUrl, setNewUrl] = useState<string | null>(null);
   const [confirmClose, setConfirmClose] = useState(false);
   const headless = isWeb() && !ov.keyring_available;
   const usenetRef = useRef<HTMLDivElement>(null);
@@ -266,6 +267,24 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     }
   }
 
+  async function changeUrl() {
+    if (newUrl === null) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await ipc.setCoordinatorUrl(newUrl.trim());
+      setNewUrl(null);
+      setMsg({ tone: "good", text: t("settings.urlChanged") });
+      void onRecheck().catch(() => {});
+    } catch (e) {
+      const key = explain(e).key;
+      // The token is fine: it is the new address that does not know it.
+      setMsg({ tone: "bad", text: key === "token" ? t("settings.urlRejected") : t(`err.${key}`) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function leave() {
     setBusy(true);
     try {
@@ -326,17 +345,35 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
               <CoordinatorJoin ov={ov} nick={nick} headless={headless} onJoined={onRecheck} />
             ) : (
             <>
-            <div className="flex items-center justify-between gap-3 text-sm">
-              <span className="min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+              <span className="min-w-0 max-w-full">
                 <span className="block text-xs text-muted">{t("settings.coordinator")}</span>
                 <span className="block truncate font-medium">{ov.coordinator_url ?? "—"}</span>
               </span>
-              {!confirmLeave && (
-                <Button variant="danger" className="h-8 shrink-0 px-3 text-xs" onClick={() => setConfirmLeave(true)}>
-                  {t("settings.leave")}
-                </Button>
+              {!confirmLeave && newUrl === null && (
+                <div className="ml-auto flex shrink-0 gap-2">
+                  <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => setNewUrl(ov.coordinator_url ?? "https://")}>
+                    {t("settings.changeUrl")}
+                  </Button>
+                  <Button variant="danger" className="h-8 px-3 text-xs" onClick={() => setConfirmLeave(true)}>
+                    {t("settings.leave")}
+                  </Button>
+                </div>
               )}
             </div>
+            {newUrl !== null && (
+              <Field label={t("settings.newUrl")} hint={t("settings.newUrlHint")}>
+                <div className="flex gap-2">
+                  <Input value={newUrl} onChange={(e) => setNewUrl(e.target.value)} placeholder="https://" autoFocus />
+                  <Button variant="ghost" className="h-10 shrink-0 px-2 text-xs" onClick={() => setNewUrl(null)}>
+                    {t("common.cancel")}
+                  </Button>
+                  <Button className="h-10 shrink-0 px-3 text-xs" onClick={changeUrl} loading={busy} disabled={!/^https?:\/\/./.test(newUrl.trim()) || newUrl.trim() === ov.coordinator_url}>
+                    {t("settings.changeUrlYes")}
+                  </Button>
+                </div>
+              </Field>
+            )}
             {confirmLeave && (
               <Notice
                 tone="warn"

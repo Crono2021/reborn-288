@@ -1,9 +1,27 @@
 # Estado del proyecto
 
-Última actualización: 2026-12-07.
+Última actualización: 2026-12-08.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
+
+> **Rendimiento en ARM sin AES: PAR2 por lotes y ChaCha20 (D42, D43,
+> 2026-12-08)** — **Validado real** en una Raspberry Pi 4B (4× Cortex-A72 sin
+> extensiones criptográficas): un perfil con `perf` mostró el 42-56 % de la CPU
+> del sistema en el bucle GF(2^16) de PAR2, limitado por memoria, y ~12 % en
+> AES-GCM por software. El codificador PAR2 aplica ahora las entradas por lotes
+> y las conexiones de datos (NNTP y descarga) dejan de ofrecer AES-GCM en
+> TLS 1.3 cuando no hay AES por hardware; NNTP reintenta con la lista completa
+> si el servidor no admite ChaCha20-Poly1305 (**Simulado** con el servidor de
+> pruebas) y `REBORN_TLS_KEEP_AES=1` lo desactiva. `cargo run --release -p reborn-par2 --example par2_bench` (1,5 GiB,
+> 57 slices de recuperación, reloj real del codificador): ~14 → 28-49 MiB/s en
+> la Pi (con el worker en marcha, medida ruidosa), 131 → 149 MiB/s en un
+> Neoverse-N1 de 2 núcleos y 199 → 550 MiB/s en un i7-9750H (AVX2, 8 hilos),
+> con huella de salida idéntica en aarch64 y x86_64. La subida real de la Pi
+> pasó de ~100-145 Mbps a ~230-255 Mbps sostenidos. Las `.par2` generadas se verifican y
+> reparan con `par2cmdline` 0.8.1 (test de interoperabilidad y fichero de
+> 400 MB con `REBORN_PAR2_REAL_FILE`). **Pendiente**: reintento automático
+> también en los clientes HTTP de descarga.
 
 > **Coordinador en su propio repositorio (2026-12-06)** — **Validado real**:
 > `crates/coordinator` y `apps/admin` viven en `Reborn288/reborn-coordinator`
@@ -253,6 +271,28 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > - Ranking paginado en el cliente (10 por página sobre el top 50 que manda el coordinador,
 >   «Ir a mi posición» y tu fila fija al final si estás por debajo del 50).
 > - Todo aplica igual en `reborn web` (mismo frontend embebido y mismos comandos).
+
+> **Pestaña «Peticiones» de la app de escritorio (2026-12-13)** — **Implementado; simulado**
+> (sin servicios reales): la app habla con la web de peticiones (`reborn-requests`, servicio
+> aparte) con el token de su worker. La web copia cada 5 min de la base del coordinador el id,
+> nick y hash del token de los workers no revocados con nick (`deploy/export-workers.sh`), así
+> que el coordinador no cambia.
+> - Pestaña «Peticiones»: abiertas / en curso / hechas, filtro película/serie, búsqueda por
+>   título, «Solo las mías»; «Me la quedo» (`in_progress`), «Soltar» (`approved`) y «Marcar
+>   hecha». La que lleva otro no se puede tocar (409 `taken`). Portadas de TMDB (la CSP de la
+>   app admite ahora `https://image.tmdb.org` en `img-src`).
+> - «Subir»: los elementos identificados que responden a una petición abierta llevan la
+>   etiqueta «Petición» y, al ponerlos en cola, la petición pasa a «En curso». Al terminar una
+>   subida aceptada por el coordinador (o duplicada: ya está en Reborn), el worker avisa a la
+>   web (`POST /api/uploads`, `crates/worker/src/requests.rs`, por `net_guard`): película o
+>   episodio exacto se cierran; temporada/serie solo si Reborn la tiene completa. La web,
+>   además, revisa cada 15 min las «En curso» contra Reborn.
+> - Limitación: las series identificadas solo por TheTVDB (sin `tmdb_id`) no casan con
+>   peticiones ni se avisan (la web usa ids de TMDB).
+> - «Subidas» muestra la velocidad de cada subida en curso (media de los sondeos).
+> - Pruebas: `requests::tests` (informe desde los metadatos, URLs inseguras rechazadas) y, en
+>   `reborn-requests`, el test de subidores (token importado, en curso de otro, `/api/uploads`,
+>   barrido). UI revisada con `VITE_MOCK=1`.
 
 > **Pestaña «Subir» de la app de escritorio, MVP local (2026-12-07)** — **Validado real (película, TMDB)**:
 > sube archivos del propio equipo a la cuenta de Usenet del usuario, sin origen (ni AllDebrid
@@ -575,6 +615,29 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   se reparte antes que lo repetido (ya en el catálogo o subiéndose/subido por
   otro trabajo); los repetidos se importan igual, se marcan «Repetido» y se
   suben al final. **Simulado** (pruebas y panel en local).
+- Reparto alterno (coordinador 0.1.33–0.1.34, desplegado el 2026-12-09): 1 película
+  y 5 episodios por turno (ajustable en Ajustes, «off» = orden de siempre);
+  cada tipo del estreno más antiguo al más nuevo y, en series, de S01E01 en
+  adelante. Si un tipo se acaba sigue el otro; la prioridad manual y «nuevo
+  antes que repetido» siguen mandando. La fecha se copia a `jobs.dispatch_date`
+  con triggers (desde `content_meta` o, si falta, TMDB) para seguir eligiendo
+  con un índice. **Simulado** (pruebas; en una copia de la base con ~580 000
+  trabajos, elegir < 1 ms). Desplegado; orden observado en producción.
+- Metadatos de catálogo: `reborn-coordinator import-meta CATALOGO.db` lee
+  `pelis`/`series` (fecha, categoría, géneros) en solo lectura y guarda los
+  géneros como ids de TMDB (`genres`, `content_genres`). Con moria: 30 271
+  películas y 9 125 series, todas las de la cola con fecha. Importado en
+  producción.
+- Enlaces marcados caídos por error: `reset-unavailable movie|series
+  [--apply]` (o Ajustes → «Enlaces marcados caídos») devuelve a la cola como
+  nuevos los trabajos fallidos o en espera por enlace caído; otros fallos no se
+  tocan. Ejecutado en producción para películas (72 717); series no.
+- Títulos que TMDB no conoce (ids propios del catálogo, p. ej. 333432 «Looney
+  Tunes»): van al final de su tipo y el panel, el catálogo público, las listas
+  y Newznab usan título, sinopsis y portada del catálogo, indicando el origen
+  (`meta_source` = `tmdb` | `catalog`; atributo Newznab `metasource`). Todo
+  queda en `content_meta`: el archivo de moria no hace falta tras importarlo.
+  **Validado real** (producción: moria importada, reparto observado).
 - Importación de archivos de cualquier tamaño: el panel los envía por partes
   de ~2 MB con progreso; se aceptan comillas tipográficas y se avisa si la
   línea es del otro tipo. Índices para paginar y reparto por estado: con
@@ -600,6 +663,12 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   progreso, el total subido y el cierre de sesión.
 - **Pendiente**. Validación con cuentas y coordinador reales, detrás de un
   proxy TLS y en la imagen Docker del worker.
+- **Implementado / simulado**. Cambiar la dirección del coordinador sin perder
+  el token (Ajustes → «Cambiar dirección», `coordinator_set_url`,
+  `reborn coordinator url`). Se comprueba el token contra la dirección nueva
+  antes de guardarla y el bucle en marcha cambia de dirección sin reiniciarse.
+  Probado contra el coordinador simulado y en la UI con `VITE_MOCK=1`;
+  pendiente de validar con el coordinador real.
 
 ## Bloqueos (requieren al usuario)
 

@@ -251,6 +251,21 @@ pub async fn mr_set_episode(
     st.snapshot_of(scope.as_deref()).await
 }
 
+/// Hand-set audio languages of an item (empty: back to the detected ones).
+#[tauri::command]
+pub async fn mr_set_languages(
+    st: State<'_, RenamerState>,
+    id: u32,
+    languages: Vec<String>,
+    scope: Option<String>,
+) -> Res<Snapshot> {
+    st.session(scope.as_deref())?
+        .lock()
+        .await
+        .set_languages(id, languages)?;
+    st.snapshot_of(scope.as_deref()).await
+}
+
 #[tauri::command]
 pub async fn mr_set_kind(
     st: State<'_, RenamerState>,

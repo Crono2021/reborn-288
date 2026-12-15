@@ -388,6 +388,32 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
     assert!(saved.coordinator.enabled);
     assert!(saved.coordinator.consent_at.is_some());
     assert_eq!(saved.coordinator.worker_id, None);
+
+    // Changing the address keeps the token. Another coordinator does not
+    // know it, so it is rejected and the saved address stays as it was.
+    let other = coordinator().await;
+    let (status, refused) = client
+        .command("coordinator_set_url", json!({ "url": other.url }))
+        .await;
+    assert_ne!(status, StatusCode::OK, "{refused}");
+    let saved = WorkerConfig::load(&Paths::under(temp.path()).config_file).unwrap();
+    assert_eq!(saved.coordinator.url.as_deref(), Some(coord.url.as_str()));
+    // The same coordinator under another name (a new domain) is accepted,
+    // and the transfer below runs through the new address.
+    let renamed = coord.url.replace("127.0.0.1", "localhost");
+    assert_ne!(renamed, coord.url);
+    let (status, changed) = client
+        .command("coordinator_set_url", json!({ "url": renamed }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let saved = WorkerConfig::load(&Paths::under(temp.path()).config_file).unwrap();
+    assert_eq!(saved.coordinator.url.as_deref(), Some(renamed.as_str()));
+    assert!(saved.coordinator.enabled);
+    assert!(saved.coordinator.consent_at.is_some());
+    let (status, overview) = client.command("overview", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["coordinator_url"], json!(renamed));
+
     let (status, started) = client.command("worker_start", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{started}");
 
@@ -583,6 +609,7 @@ async fn collaborating_requires_a_nick() {
             name: "Movie.mkv".into(),
             folder: vec![],
             remote: None,
+            media_info: None,
         }],
         account: None,
         metadata: None,

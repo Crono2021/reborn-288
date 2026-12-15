@@ -11,6 +11,7 @@ pub mod local_remote;
 pub mod local_upload;
 pub mod nzb_source;
 pub mod replica;
+pub mod requests;
 pub mod retention;
 pub mod runner;
 pub mod schedule;

@@ -39,6 +39,7 @@ pub fn job_of(plan: UploadPlan, account: Option<String>) -> LocalJob {
         None => (None, Vec::new()),
     };
     remote.resize(plan.files.len(), None);
+    let mut media_info = plan.media_info;
     LocalJob {
         title: plan.title,
         account,
@@ -56,6 +57,8 @@ pub fn job_of(plan: UploadPlan, account: Option<String>) -> LocalJob {
                 name,
                 folder: plan.folder.clone(),
                 remote,
+                // the analysis is of the first (main) file
+                media_info: media_info.take(),
             })
             .collect(),
         metadata: Some(plan.metadata),

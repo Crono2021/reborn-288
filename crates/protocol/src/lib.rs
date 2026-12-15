@@ -508,6 +508,14 @@ pub struct LocalMediaMetadata {
     pub tvdb_id: Option<u64>,
     pub season: Option<u32>,
     pub episodes: Vec<u32>,
+    /// Audio languages (ISO 639-2, e.g. `spa`) as the uploader confirmed
+    /// them; «Subir» does not upload without them. Older coordinators ignore
+    /// it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_languages: Vec<String>,
+    /// Quality label shown in the upload's name, e.g. `1080p` or `4k`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +543,10 @@ pub struct LocalPublicationFile {
     /// Input byte fingerprint, if the worker has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_hash: Option<String>,
+    /// Technical details read from the file while it was uploaded, as for
+    /// [`CompletedFile`]. Older coordinators ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_info: Option<FileMediaInfo>,
 }
 
 /// What a worker checked after posting a job (pipelined `STAT` of every

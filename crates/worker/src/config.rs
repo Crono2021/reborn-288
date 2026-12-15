@@ -188,6 +188,10 @@ pub struct WorkerConfig {
     /// `None` preserves the old role=checker selection behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checker: Option<CheckerSettings>,
+    /// The request site (`reborn-requests`). `None`:
+    /// [`crate::requests::DEFAULT_REQUESTS_URL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_url: Option<String>,
 }
 
 fn default_auto_update() -> bool {
@@ -213,6 +217,7 @@ impl Default for WorkerConfig {
             par2: Par2Config::default(),
             auto_update: true,
             checker: None,
+            requests_url: None,
         }
     }
 }

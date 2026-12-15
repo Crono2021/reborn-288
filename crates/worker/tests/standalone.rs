@@ -391,12 +391,14 @@ async fn local_files_to_nzb_in_memory_and_named_manifest() {
                 name: "Dark (2017) - S02E08 - Fin y principio.mkv".into(),
                 folder: folder.clone(),
                 remote: None,
+                media_info: None,
             },
             LocalFile {
                 path: subs.clone(),
                 name: "Dark (2017) - S02E08 - Fin y principio.spa.srt".into(),
                 folder: folder.clone(),
                 remote: None,
+                media_info: None,
             },
         ],
         account: None,
@@ -529,6 +531,7 @@ async fn local_upload_needs_an_upload_account() {
             name: "A.mkv".into(),
             folder: vec![],
             remote: None,
+            media_info: None,
         }],
         account: None,
         metadata: None,
@@ -615,6 +618,8 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
         tvdb_id: Some(334824),
         season: Some(2),
         episodes: vec![8],
+        audio_languages: vec!["spa".into(), "eng".into()],
+        quality: Some("1080p".into()),
     };
     let job = LocalJob {
         title: "Dark (2017) - S02E08".into(),
@@ -623,6 +628,17 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
             name: "Dark - S02E08.mkv".into(),
             folder: vec!["Dark (2017)".into(), "Temporada 2".into()],
             remote: None,
+            media_info: Some(reborn_protocol::FileMediaInfo {
+                width: 3840,
+                height: 2160,
+                video_codec: "h265".into(),
+                hdr_format: "HDR10+".into(),
+                audio: vec![],
+                subtitles: vec![],
+                duration_secs: Some(60),
+                container_title: String::new(),
+                container_ext: "mkv".into(),
+            }),
         }],
         account: None,
         metadata: Some(metadata.clone()),
@@ -662,6 +678,14 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
     assert_eq!(publications.len(), 1);
     let publication = &publications[0];
     assert_eq!(publication.metadata, Some(metadata));
+    // the MediaInfo analysis made before the upload is what is reported
+    assert_eq!(
+        publication.manifest.files[0]
+            .media_info
+            .as_ref()
+            .map(|m| m.hdr_format.as_str()),
+        Some("HDR10+")
+    );
     assert_eq!(
         publication.confidence,
         LocalPublicationConfidence::Unverified
@@ -745,6 +769,7 @@ async fn local_uploads_have_their_own_pause() {
                 name: format!("{name}.mkv"),
                 folder: vec![],
                 remote: None,
+                media_info: None,
             }],
             account: None,
             metadata: None,
@@ -844,12 +869,14 @@ async fn remote_link_files_are_streamed_with_normalized_names() {
                 name: "Movie (2020) 1080p.mkv".into(),
                 folder: vec![],
                 remote: Some(listing.files[0].file.clone()),
+                media_info: None,
             },
             LocalFile {
                 path: Default::default(),
                 name: "Movie (2020) 1080p.spa.srt".into(),
                 folder: vec![],
                 remote: Some(listing.files[1].file.clone()),
+                media_info: None,
             },
         ],
         account: None,
@@ -915,6 +942,7 @@ async fn nzb_contents_are_uploaded_again() {
             name: "Some.Movie.2021.mkv".into(),
             folder: vec![],
             remote: None,
+            media_info: None,
         }],
         account: None,
         metadata: None,
@@ -946,6 +974,7 @@ async fn nzb_contents_are_uploaded_again() {
             name: "Some Movie (2021).mkv".into(),
             folder: vec![],
             remote: Some(listing.files[0].file.clone()),
+            media_info: None,
         }],
         account: None,
         metadata: None,
@@ -1013,6 +1042,7 @@ async fn encrypted_rar_volumes_in_an_nzb_are_uploaded_as_one_file() {
                 name: format!("v{i}.bin"),
                 folder: vec![],
                 remote: None,
+                media_info: None,
             }],
             account: None,
             metadata: None,
@@ -1062,6 +1092,7 @@ async fn encrypted_rar_volumes_in_an_nzb_are_uploaded_as_one_file() {
                 name: f.file.name.clone(),
                 folder: vec![],
                 remote: Some(f.file.clone()),
+                media_info: None,
             })
             .collect(),
         account: None,
@@ -1166,6 +1197,7 @@ async fn archives_on_disk_are_uploaded_as_single_files() {
                 name: f.name.clone(),
                 folder: vec![],
                 remote: Some(f.clone()),
+                media_info: None,
             }],
             account: None,
             metadata: None,
@@ -1191,6 +1223,7 @@ async fn archives_on_disk_are_uploaded_as_single_files() {
             name: "x.mkv".into(),
             folder: vec![],
             remote: Some(files[1].clone()),
+            media_info: None,
         }],
         account: None,
         metadata: None,

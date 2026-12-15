@@ -28,7 +28,7 @@
 use async_trait::async_trait;
 use reborn_core::Secret;
 use reborn_providers::http::{HttpByteSource, USER_AGENT, retry_after_secs};
-use reborn_providers::net_guard::{NetPolicy, guarded_client};
+use reborn_providers::net_guard::{NetPolicy, guarded_bulk_client};
 use reborn_providers::{
     ByteSource, OpenedStream, ResolvedLink, SourceError, SourceFile, SourceProvider,
 };
@@ -343,7 +343,8 @@ impl AllDebridClient {
             .map_err(|_| SourceError::Unexpected("invalid base URL".into()))?;
         reborn_providers::net_guard::check_url(&base, cfg.policy)
             .map_err(|e| SourceError::Blocked(e.to_string()))?;
-        let http = guarded_client(cfg.policy, USER_AGENT)
+        // The same client downloads the unlocked files.
+        let http = guarded_bulk_client(cfg.policy, USER_AGENT)
             .map_err(|e| SourceError::Unexpected(e.to_string()))?;
         Ok(Self {
             http,

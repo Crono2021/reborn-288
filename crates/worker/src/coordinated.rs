@@ -63,13 +63,27 @@ fn validate_url(raw: &str) -> Result<url::Url, CoordError> {
 
 pub struct CoordinatorClient {
     http: reqwest::Client,
-    base: String,
+    /// Swappable so a running loop can follow a change of address.
+    base: std::sync::RwLock<String>,
     token: Secret,
     #[cfg(test)]
     complete_gate: Option<Arc<tests::CompleteGate>>,
 }
 
 impl CoordinatorClient {
+    fn base(&self) -> String {
+        self.base.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Switches to another address of the same coordinator; requests already
+    /// sent finish against the old one.
+    pub fn set_base(&self, raw: &str) -> Result<(), CoordError> {
+        let u = validate_url(raw)?;
+        *self.base.write().unwrap_or_else(|e| e.into_inner()) =
+            u.as_str().trim_end_matches('/').to_string();
+        Ok(())
+    }
+
     pub fn new(base: &str, token: Secret) -> Result<Self, CoordError> {
         let u = validate_url(base)?;
         reborn_core::tls::install_default_provider();
@@ -88,7 +102,7 @@ impl CoordinatorClient {
             .map_err(|e| CoordError::Http(e.to_string()))?;
         Ok(Self {
             http,
-            base: u.as_str().trim_end_matches('/').to_string(),
+            base: std::sync::RwLock::new(u.as_str().trim_end_matches('/').to_string()),
             token,
             #[cfg(test)]
             complete_gate: None,
@@ -103,7 +117,7 @@ impl CoordinatorClient {
     ) -> Result<Option<R>, CoordError> {
         let mut req = self
             .http
-            .post(format!("{}/api/v1/worker/{path}", self.base))
+            .post(format!("{}/api/v1/worker/{path}", self.base()))
             .json(body);
         if auth {
             req = req.bearer_auth(self.token.expose());
@@ -156,7 +170,7 @@ impl CoordinatorClient {
     pub async fn overview(&self) -> Result<proto::NetworkOverview, CoordError> {
         let r = self
             .http
-            .get(format!("{}/api/v1/worker/overview", self.base))
+            .get(format!("{}/api/v1/worker/overview", self.base()))
             .bearer_auth(self.token.expose())
             .timeout(Duration::from_secs(30))
             .send()
@@ -191,7 +205,7 @@ impl CoordinatorClient {
     pub async fn community(&self) -> Result<Option<proto::CommunityOverview>, CoordError> {
         let r = self
             .http
-            .get(format!("{}/api/v1/worker/community", self.base))
+            .get(format!("{}/api/v1/worker/community", self.base()))
             .bearer_auth(self.token.expose())
             .timeout(Duration::from_secs(30))
             .send()
@@ -269,7 +283,7 @@ impl CoordinatorClient {
     ) -> Result<Option<proto::DuplicateCheckResponse>, CoordError> {
         let r = self
             .http
-            .post(format!("{}/api/v1/worker/check-duplicate", self.base))
+            .post(format!("{}/api/v1/worker/check-duplicate", self.base()))
             .bearer_auth(self.token.expose())
             .timeout(Duration::from_secs(15))
             .json(req)
@@ -297,7 +311,7 @@ impl CoordinatorClient {
     ) -> Result<bool, CoordError> {
         let response = self
             .http
-            .post(format!("{}/api/v1/worker/local-publication", self.base))
+            .post(format!("{}/api/v1/worker/local-publication", self.base()))
             .bearer_auth(self.token.expose())
             .json(req)
             .send()
@@ -430,6 +444,32 @@ pub async fn join_with_worker_token(
         .await
         .map_err(|e| WorkerError::Other(e.to_string()))?;
     set_joined_config(ctx, url, None);
+    Ok(())
+}
+
+/// Points an already joined worker at another address of the same
+/// coordinator (e.g. after a domain change), keeping its worker token.
+///
+/// The token is verified against the new address first: only the coordinator
+/// that issued it accepts it, so a typo or another coordinator is rejected and
+/// the current configuration is left untouched.
+pub async fn change_url(ctx: &mut WorkerContext, url: &str) -> Result<(), WorkerError> {
+    let c = &ctx.config.coordinator;
+    if !c.enabled || c.url.is_none() {
+        return Err(WorkerError::Other(CoordError::NotJoined.to_string()));
+    }
+    let token = ctx.secrets.get(names::COORDINATOR_TOKEN)?.ok_or_else(|| {
+        WorkerError::Other(
+            "coordinator worker token missing; set REBORN_COORDINATOR_TOKEN_FILE to a file containing your worker token".into(),
+        )
+    })?;
+    let client =
+        CoordinatorClient::new(url, token).map_err(|e| WorkerError::Other(e.to_string()))?;
+    client
+        .overview()
+        .await
+        .map_err(|e| WorkerError::Other(e.to_string()))?;
+    ctx.config.coordinator.url = Some(url.trim().to_string());
     Ok(())
 }
 
@@ -1343,32 +1383,7 @@ async fn finish_assignment(
                         sha256: f.record.sha256.clone().unwrap_or_default(),
                         sample_hash: f.record.sample_hash.clone(),
                         original_path: f.record.original_path.clone(),
-                        media_info: f.media_info.as_ref().map(|m| proto::FileMediaInfo {
-                            width: m.width,
-                            height: m.height,
-                            video_codec: m.video_codec.clone(),
-                            hdr_format: m.hdr_format.clone(),
-                            audio: m
-                                .audio
-                                .iter()
-                                .map(|a| proto::AudioStreamInfo {
-                                    codec: a.codec.clone(),
-                                    channels: a.channels,
-                                    language: a.language.clone(),
-                                })
-                                .collect(),
-                            subtitles: m
-                                .subtitles
-                                .iter()
-                                .map(|s| proto::SubtitleStreamInfo {
-                                    language: s.language.clone(),
-                                    forced: s.forced,
-                                })
-                                .collect(),
-                            duration_secs: m.duration_secs,
-                            container_title: m.container_title.clone(),
-                            container_ext: m.container_ext.clone(),
-                        }),
+                        media_info: proto_media_info(f),
                     })
                     .collect(),
                 source_id: observer.source_id.lock().unwrap().clone(),
@@ -1953,8 +1968,169 @@ fn spawn_heartbeats(
     })
 }
 
+/// The protocol form of what the transfer read from a file's headers.
+pub(crate) fn proto_media_info(f: &reborn_transfer::FileOutcome) -> Option<proto::FileMediaInfo> {
+    let m = f.media_info.as_ref()?;
+    Some(proto::FileMediaInfo {
+        width: m.width,
+        height: m.height,
+        video_codec: m.video_codec.clone(),
+        hdr_format: m.hdr_format.clone(),
+        audio: m
+            .audio
+            .iter()
+            .map(|a| proto::AudioStreamInfo {
+                codec: a.codec.clone(),
+                channels: a.channels,
+                language: a.language.clone(),
+            })
+            .collect(),
+        subtitles: m
+            .subtitles
+            .iter()
+            .map(|s| proto::SubtitleStreamInfo {
+                language: s.language.clone(),
+                forced: s.forced,
+            })
+            .collect(),
+        duration_secs: m.duration_secs,
+        container_title: m.container_title.clone(),
+        container_ext: m.container_ext.clone(),
+    })
+}
+
+/// Two readings of one file combined field by field: `primary` (MediaInfo,
+/// made before the upload) wins where it has a value and `secondary` (the
+/// transfer's header probe) fills what it lacks. Tracks are matched by
+/// position; the longer track list is kept.
+pub(crate) fn merge_media_info(
+    primary: Option<proto::FileMediaInfo>,
+    secondary: Option<proto::FileMediaInfo>,
+) -> Option<proto::FileMediaInfo> {
+    let (mut a, b) = match (primary, secondary) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return a.or(b),
+    };
+    fn text(a: &mut String, b: String) {
+        if a.trim().is_empty() {
+            *a = b;
+        }
+    }
+    if a.width <= 0 || a.height <= 0 {
+        a.width = b.width;
+        a.height = b.height;
+    }
+    text(&mut a.video_codec, b.video_codec);
+    let (ha, hb) = (
+        a.hdr_format.to_ascii_lowercase(),
+        b.hdr_format.to_ascii_lowercase(),
+    );
+    if ha.trim().is_empty() {
+        a.hdr_format = b.hdr_format;
+    } else if !hb.trim().is_empty() && !ha.contains(hb.trim()) && !hb.contains(ha.trim()) {
+        a.hdr_format = format!("{} / {}", a.hdr_format, b.hdr_format);
+    } else if hb.contains(ha.trim()) {
+        a.hdr_format = b.hdr_format;
+    }
+    a.duration_secs = a.duration_secs.or(b.duration_secs);
+    text(&mut a.container_title, b.container_title);
+    text(&mut a.container_ext, b.container_ext);
+
+    let (mut audio, other) = if b.audio.len() > a.audio.len() {
+        (b.audio, std::mem::take(&mut a.audio))
+    } else {
+        (std::mem::take(&mut a.audio), b.audio)
+    };
+    let unknown = |l: &str| l.trim().is_empty() || l.eq_ignore_ascii_case("und");
+    for (t, o) in audio.iter_mut().zip(other) {
+        text(&mut t.codec, o.codec);
+        if t.channels <= 0 {
+            t.channels = o.channels;
+        }
+        if unknown(&t.language) && !unknown(&o.language) {
+            t.language = o.language;
+        }
+    }
+    a.audio = audio;
+
+    let (mut subs, other) = if b.subtitles.len() > a.subtitles.len() {
+        (b.subtitles, std::mem::take(&mut a.subtitles))
+    } else {
+        (std::mem::take(&mut a.subtitles), b.subtitles)
+    };
+    for (t, o) in subs.iter_mut().zip(other) {
+        if unknown(&t.language) && !unknown(&o.language) {
+            t.language = o.language;
+        }
+        t.forced |= o.forced;
+    }
+    a.subtitles = subs;
+    Some(a)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn media_info_readings_complete_each_other() {
+        let track = |codec: &str, channels: i64, language: &str| proto::AudioStreamInfo {
+            codec: codec.into(),
+            channels,
+            language: language.into(),
+        };
+        let mediainfo = proto::FileMediaInfo {
+            width: 3840,
+            height: 2160,
+            video_codec: "h265".into(),
+            hdr_format: "HDR10+".into(),
+            audio: vec![track("TrueHD", 8, ""), track("AC3", 6, "eng")],
+            subtitles: vec![],
+            duration_secs: None,
+            container_title: String::new(),
+            container_ext: String::new(),
+        };
+        let headers = proto::FileMediaInfo {
+            width: 3840,
+            height: 2160,
+            video_codec: String::new(),
+            hdr_format: "Dolby Vision".into(),
+            audio: vec![
+                track("", 0, "spa"),
+                track("AC3", 6, "eng"),
+                track("AAC", 2, "spa"),
+            ],
+            subtitles: vec![proto::SubtitleStreamInfo {
+                language: "spa".into(),
+                forced: true,
+            }],
+            duration_secs: Some(6960),
+            container_title: "Back to the Future".into(),
+            container_ext: "mkv".into(),
+        };
+        let m = merge_media_info(Some(mediainfo.clone()), Some(headers)).unwrap();
+        assert_eq!(m.video_codec, "h265");
+        assert_eq!(m.hdr_format, "HDR10+ / Dolby Vision");
+        assert_eq!(m.duration_secs, Some(6960));
+        assert_eq!(m.container_ext, "mkv");
+        assert_eq!(
+            m.audio,
+            [
+                track("TrueHD", 8, "spa"),
+                track("AC3", 6, "eng"),
+                track("AAC", 2, "spa")
+            ]
+        );
+        assert_eq!(m.subtitles.len(), 1);
+        assert_eq!(
+            merge_media_info(Some(mediainfo.clone()), None),
+            Some(mediainfo.clone())
+        );
+        assert_eq!(
+            merge_media_info(None, Some(mediainfo.clone())),
+            Some(mediainfo)
+        );
+        assert_eq!(merge_media_info(None, None), None);
+    }
     use super::*;
     use crate::config::{Paths, UsenetProfile, WorkerConfig};
     use crate::runner::Overrides;

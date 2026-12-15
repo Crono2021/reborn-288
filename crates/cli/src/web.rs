@@ -194,6 +194,9 @@ async fn command(
             })
             .await
         }
+        "coordinator_set_url" => {
+            call::<SetUrl, _, _, _>(args, |a| service.coordinator_set_url(a.url)).await
+        }
         "coordinator_leave" => call::<Empty, _, _, _>(args, |_| service.coordinator_leave()).await,
         "worker_start" => call::<Empty, _, _, _>(args, |_| service.worker_start()).await,
         "worker_stop" => call::<Empty, _, _, _>(args, |_| service.worker_stop()).await,
@@ -236,6 +239,10 @@ struct Join {
     token: String,
     name: String,
     consent: bool,
+}
+#[derive(serde::Deserialize)]
+struct SetUrl {
+    url: String,
 }
 
 async fn call<A: DeserializeOwned, F, Fut, T>(args: Value, invoke: F) -> Result<Value, ApiError>

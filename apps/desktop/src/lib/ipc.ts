@@ -283,6 +283,7 @@ export const ipc = {
   setManualPause: (paused: boolean) => call<void>("set_manual_pause", { paused }),
   resetUploadCap: () => call<void>("reset_upload_cap"),
   join: (url: string, token: string, name: string, consent: boolean) => call<string>("coordinator_join", { url, token, name, consent }),
+  setCoordinatorUrl: (url: string) => call<void>("coordinator_set_url", { url }),
   leave: () => call<void>("coordinator_leave"),
   workerStart: () => call<void>("worker_start"),
   workerStop: () => call<void>("worker_stop"),
@@ -435,6 +436,7 @@ function renamerApi(scope?: "upload") {
     choose: (ids: number[], candidate: Candidate) => call<RenamerState>("mr_choose", { ids, candidate, ...s }),
     setEpisode: (id: number, season: number, episodes: number[]) => call<RenamerState>("mr_set_episode", { id, season, episodes, ...s }),
     setKind: (id: number, kind: MediaKind) => call<RenamerState>("mr_set_kind", { id, kind, ...s }),
+    setLanguages: (id: number, languages: string[]) => call<RenamerState>("mr_set_languages", { id, languages, ...s }),
     setOptions: (options: RenamerOptions) => call<RenamerState>("mr_set_options", { options }),
     rename: (ids: number[]) => call<{ report: RenameReport; state: RenamerState }>("mr_rename", { ids }),
     undo: () => call<{ report: RenameReport; state: RenamerState }>("mr_undo"),
@@ -499,6 +501,55 @@ export const uploads = {
   /** Adds the videos inside archives (.rar sets, .001 splits) under files or folders, read without extracting. */
   addArchives: (paths: string[], mode: ScanMode, password?: string) => call<RemoteAddReport>("up_add_archives", { paths, mode, password: password ?? null }),
 };
+
+// ---------------------------------------------------------------------------
+// «Peticiones» (src-tauri/src/requests.rs): the request site, signed in with
+// this worker's coordinator token. Finished uploads are reported by the worker.
+
+export type RequestStatus = "pending" | "approved" | "in_progress" | "rejected" | "done";
+export interface RequestItem {
+  id: number;
+  type: "movie" | "series";
+  tmdb_id: number;
+  /** `null` = the whole series (or a film). */
+  season: number | null;
+  /** `null` = the whole season. */
+  episode: number | null;
+  status: RequestStatus;
+  votes: number;
+  title: string | null;
+  year: number | null;
+  poster: string | null;
+  note: string | null;
+  handled_by: string | null;
+  source: string | null;
+  /** «En curso» with this worker. */
+  mine: boolean;
+  created_at: number;
+  updated_at: number;
+}
+export interface RequestQuery {
+  status?: "open" | "in_progress" | "done";
+  kind?: "movie" | "series";
+  q?: string;
+  tmdb?: number[];
+  offset?: number;
+}
+export const requests = {
+  me: () => call<{ label: string; uploader: boolean }>("rq_me"),
+  list: (query: RequestQuery) => call<{ total: number; items: RequestItem[] }>("rq_list", { query: { tmdb: [], offset: 0, ...query } }),
+  setStatus: (id: number, status: "in_progress" | "approved" | "done") => call<null>("rq_set_status", { id, status }),
+};
+
+/** True when uploading this identified item answers (part of) the request. */
+export function answersRequest(r: RequestItem, it: { kind: MediaKind; tmdb: number; season: number; episodes: number[] }): boolean {
+  if (r.tmdb_id !== it.tmdb) return false;
+  if (it.kind === "movie") return r.type === "movie";
+  if (r.type !== "series") return false;
+  if (r.season === null) return true;
+  if (r.season !== it.season) return false;
+  return r.episode === null || it.episodes.length === 0 || it.episodes.includes(r.episode);
+}
 
 /**
  * Files or folders dragged from the OS onto the window (Tauri's native

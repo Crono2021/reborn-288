@@ -3,6 +3,7 @@
 use crate::config::{Paths, SourceKind, UsenetProfile};
 use crate::local_remote::RemoteListing;
 use crate::local_upload::{LocalJob, LocalUploadView, LocalUploads};
+use crate::requests::{RequestPage, RequestQuery, RequestsClient, RequestsMe};
 use crate::runner::{self, RunObserver, WorkerContext};
 use crate::secrets::{LayeredStore, SecretStore, names};
 use crate::{WorkerConfig, coordinated};
@@ -44,6 +45,7 @@ struct Lifecycle {
 struct RunningWorker {
     stop: CancellationToken,
     task: JoinHandle<()>,
+    client: Arc<coordinated::CoordinatorClient>,
 }
 
 impl Lifecycle {
@@ -191,6 +193,37 @@ impl LocalService {
         self.upload_local(job).await
     }
 
+    async fn requests_client(&self) -> Res<RequestsClient> {
+        let ctx = self.ctx.read().await.clone();
+        RequestsClient::for_context(&ctx).map_err(err)
+    }
+
+    /// Who the request site says this worker is (its nick).
+    pub async fn requests_me(&self) -> Res<RequestsMe> {
+        self.requests_client().await?.me().await.map_err(err)
+    }
+
+    /// Requests on the request site.
+    pub async fn requests_list(&self, query: RequestQuery) -> Res<RequestPage> {
+        self.requests_client()
+            .await?
+            .list(&query)
+            .await
+            .map_err(err)
+    }
+
+    /// Takes a request («En curso»), lets it go (`approved`) or marks it done.
+    pub async fn requests_set_status(&self, id: u64, status: &str) -> Res<()> {
+        if !matches!(status, "in_progress" | "approved" | "done") {
+            return Err("requests_forbidden".into());
+        }
+        self.requests_client()
+            .await?
+            .set_status(id, status)
+            .await
+            .map_err(err)
+    }
+
     pub fn local_uploads(&self) -> Vec<LocalUploadView> {
         self.local_uploads.list()
     }
@@ -282,6 +315,7 @@ impl LocalService {
             wake: Some(self.updater.wake_handle()),
         };
         loop_running.store(true, Ordering::Release);
+        let loop_client = Arc::clone(&client);
         let task = tokio::spawn(async move {
             struct RunningGuard(Arc<AtomicBool>, Arc<AtomicBool>);
             impl Drop for RunningGuard {
@@ -293,7 +327,7 @@ impl LocalService {
             let _guard = RunningGuard(loop_running, parked);
             let result = coordinated::run_loop_with_updates(
                 ctx,
-                client,
+                loop_client,
                 task_stop,
                 Default::default(),
                 Some(Arc::clone(&obs)),
@@ -305,7 +339,7 @@ impl LocalService {
                 *werr.lock().await = Some(err(e));
             }
         });
-        lifecycle.worker = Some(RunningWorker { stop, task });
+        lifecycle.worker = Some(RunningWorker { stop, task, client });
         Ok(())
     }
 
@@ -657,6 +691,26 @@ impl LocalService {
         self.reload(ctx.config.clone()).await?;
         self.restart_worker(&mut lifecycle).await?;
         Ok(id)
+    }
+
+    /// Changes the coordinator address without leaving: the worker keeps its
+    /// token and identity. A running loop switches to the new address in
+    /// place, so a transfer in progress is not interrupted.
+    pub async fn coordinator_set_url(&self, url: String) -> Res<()> {
+        let lifecycle = self.operations.lock().await;
+        coordinator_url(&url)?;
+        let mut ctx = WorkerContext::open(
+            self.paths.clone(),
+            self.ctx.read().await.config.clone(),
+            self.secrets.clone(),
+        )
+        .map_err(err)?;
+        coordinated::change_url(&mut ctx, &url).await.map_err(err)?;
+        self.reload(ctx.config.clone()).await?;
+        if let Some(worker) = lifecycle.worker.as_ref() {
+            worker.client.set_base(&url).map_err(err)?;
+        }
+        Ok(())
     }
 
     pub async fn coordinator_leave(&self) -> Res<()> {

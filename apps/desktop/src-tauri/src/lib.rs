@@ -12,6 +12,7 @@
 //! * Capabilities restrict the webview to these commands.
 
 mod media_renamer;
+mod requests;
 mod upload;
 
 use reborn_worker::WorkerConfig;
@@ -99,6 +100,11 @@ async fn coordinator_join(
     consent: bool,
 ) -> Res<String> {
     app.coordinator_join(url, token, name, consent).await
+}
+
+#[tauri::command]
+async fn coordinator_set_url(app: State<'_, Arc<LocalService>>, url: String) -> Res<()> {
+    app.coordinator_set_url(url).await
 }
 
 #[tauri::command]
@@ -236,6 +242,7 @@ pub fn run() {
             set_manual_pause,
             reset_upload_cap,
             coordinator_join,
+            coordinator_set_url,
             coordinator_leave,
             worker_start,
             worker_stop,
@@ -251,6 +258,7 @@ pub fn run() {
             media_renamer::commands::mr_choose,
             media_renamer::commands::mr_set_episode,
             media_renamer::commands::mr_set_kind,
+            media_renamer::commands::mr_set_languages,
             media_renamer::commands::mr_set_options,
             media_renamer::commands::mr_rename,
             media_renamer::commands::mr_undo,
@@ -265,7 +273,10 @@ pub fn run() {
             upload::up_add_link,
             upload::up_add_nzb,
             upload::up_add_archives,
-            upload::up_nzb
+            upload::up_nzb,
+            requests::rq_me,
+            requests::rq_list,
+            requests::rq_set_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running reborn");

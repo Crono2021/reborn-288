@@ -37,6 +37,36 @@ export function useProblem() {
   );
 }
 
+/** Most episodes one range may give (a typo like «1-8700» stays harmless). */
+const MAX_EPISODES = 1000;
+
+/** Episodes typed as numbers and ranges: «1, 2», «1-87», «1-3, 5». */
+export function parseEpisodes(text: string): number[] {
+  const out = new Set<number>();
+  for (const part of text.split(/[,;\s]+/).filter(Boolean)) {
+    const m = part.match(/^(\d+)(?:[-–](\d+))?$/);
+    if (!m) continue;
+    const a = parseInt(m[1]!, 10);
+    const b = m[2] === undefined ? a : parseInt(m[2], 10);
+    const [lo, hi] = a <= b ? [a, b] : [b, a];
+    for (let e = lo; e <= hi && out.size < MAX_EPISODES; e++) out.add(e);
+  }
+  return [...out].sort((x, y) => x - y);
+}
+
+/** The inverse: consecutive episodes as ranges («1-87, 90»). */
+export function formatEpisodes(eps: number[]): string {
+  const sorted = [...new Set(eps)].sort((x, y) => x - y);
+  const parts: string[] = [];
+  for (let i = 0; i < sorted.length; ) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j]! + 1) j++;
+    parts.push(j - i >= 2 ? `${sorted[i]}-${sorted[j]}` : sorted.slice(i, j + 1).join(", "));
+    i = j + 1;
+  }
+  return parts.join(", ");
+}
+
 export function errorText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
 }
@@ -362,7 +392,7 @@ export function ItemSheet({
     setYear(item.year ? String(item.year) : "");
     setKind(item.kind);
     setSeason(item.season >= 0 ? String(item.season) : "");
-    setEpisodes(item.episodes.join(", "));
+    setEpisodes(formatEpisodes(item.episodes));
   }, [item?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!item) return null;
@@ -499,10 +529,7 @@ export function ItemSheet({
             className="flex items-end gap-2"
             onSubmit={(e) => {
               e.preventDefault();
-              const eps = episodes
-                .split(/[,\s]+/)
-                .map((x) => parseInt(x, 10))
-                .filter((x) => Number.isFinite(x) && x >= 0);
+              const eps = parseEpisodes(episodes);
               run("episode", () => api.setEpisode(item.id, parseInt(season || "-1", 10), eps));
             }}
           >

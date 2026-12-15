@@ -4,15 +4,23 @@
 //!   [`Par2Config::max_ram_bytes`] (128 MiB..1 GiB, sized to the machine when
 //!   not configured). The finished volumes reuse the very same buffers
 //!   ([`Par2Volume::chunks`]), so serialization adds no second copy.
-//! * **Zero slice buffering**: incoming segments are multiplied directly into
-//!   their sub-offset of every recovery slice, even when a slice spans several
-//!   Usenet segments.
-//! * **Parallel**: every chunk is split into independent tasks (whole-file
+//! * **Input batching**: incoming segments are queued (zero-copy `Bytes`, at
+//!   most [`BATCH_SLICES`] input slices, [`BATCH_MAX_BYTES`] and an eighth of
+//!   the RAM ceiling per batch, with one batch in flight and one filling) and
+//!   multiplied together into their
+//!   sub-offset of every recovery slice. Recovery data is far larger than any
+//!   CPU cache, so applying one segment at a time streams the whole recovery
+//!   set through RAM once per segment; applying a batch keeps each 16 KiB
+//!   recovery tile in L1 while every queued input is accumulated into it,
+//!   cutting recovery memory traffic by the batch factor. GF(2^16) addition
+//!   commutes, so the output is bit-identical to unbatched encoding.
+//! * **Parallel**: every batch is split into independent tasks (whole-file
 //!   MD5, per-slice MD5 + CRC32, and GF(2^16) multiply-accumulate over
 //!   64 KiB recovery blocks x groups of 8 recovery slices) that a persistent
-//!   pool *and the calling thread* pull from a shared counter. All cores stay
-//!   busy even with very few recovery slices, and hashing never serializes
-//!   the pipeline.
+//!   pool pulls from a shared counter while the caller keeps queueing; the
+//!   calling thread joins in whenever it has to wait for the pool. All cores
+//!   stay busy even with very few recovery slices, and hashing never
+//!   serializes the pipeline.
 //! * **Robust**: a panic inside a task is caught, the job still completes
 //!   (no deadlock) and [`StreamingPar2::finish`] reports the failure instead
 //!   of emitting corrupt recovery data.
@@ -56,6 +64,16 @@ const BLOCK_BYTES: usize = 64 * 1024;
 const TILE_BYTES: usize = 16 * 1024;
 /// Recovery slices updated per GF task (8 x 16 KiB destination tiles stay in L2).
 const GROUP: usize = 8;
+/// Input slices accumulated before a batch is handed to the pool.
+const BATCH_SLICES: usize = 8;
+/// Upper bound on queued input bytes per batch (two batches can be alive).
+const BATCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// A batch never holds more than this fraction of the PAR2 RAM ceiling, so
+/// the input kept alive by the encoder (two batches) stays within a quarter
+/// of [`Par2Config::max_ram_bytes`] on small machines.
+const BATCH_RAM_DIVISOR: u64 = 8;
+/// Upper bound on queued pieces per batch (pathological tiny chunks).
+const BATCH_MAX_PIECES: usize = 4096;
 /// Upper bound on worker threads per encoder.
 const MAX_WORKERS: usize = 63;
 
@@ -360,20 +378,33 @@ impl Recovery {
     }
 }
 
-struct EncodeJob {
+/// One queued piece of a single input slice.
+struct Piece {
     /// Bytes to multiply into the recovery slices, starting at `offset`
-    /// (always even) within the current input slice.
+    /// (always even) within the input slice. May be empty (hash-only piece).
     gf: Bytes,
     offset: usize,
+    /// Per-recovery-exponent tables of the input slice `gf` belongs to.
+    tables: Arc<[MulTable]>,
     /// Bytes to feed to the hashers (may differ from `gf` around odd boundaries).
     hash: Bytes,
-    tables: Arc<[MulTable]>,
-    hash_tasks: usize,
-    first_block: usize,
+    /// The input slice ends right after this piece's `hash` bytes.
+    closes_slice: bool,
 }
 
+struct BatchJob {
+    /// Pieces in stream order (the hash tasks rely on it).
+    pieces: Vec<Piece>,
+    /// Recovery blocks `first_block..first_block + blocks` cover every piece.
+    first_block: usize,
+    blocks: usize,
+}
+
+/// Hash tasks per batch: whole-file MD5, then per-slice MD5 + CRC32.
+const HASH_TASKS: usize = 2;
+
 enum JobKind {
-    Encode(EncodeJob),
+    Batch(BatchJob),
     PacketHashes { recovery_set_id: [u8; 16] },
 }
 
@@ -397,48 +428,85 @@ struct Shared {
     recovery: Recovery,
     file_hash: Mutex<FileHasher>,
     slice_hash: Mutex<SliceHasher>,
+    /// MD5 + CRC32 of every closed input slice, in order.
+    slice_checksums: Mutex<Vec<([u8; 16], u32)>>,
     packet_hashes: Mutex<Vec<Option<[u8; 16]>>>,
     /// Set when any task panicked: the recovery data can no longer be trusted.
     failed: AtomicBool,
+    /// Set when the encoder is dropped: pending tasks are abandoned.
+    cancel: AtomicBool,
 }
 
 fn exec_task(shared: &Shared, job: &Job, t: usize) {
     match &job.kind {
-        JobKind::Encode(e) => {
-            if t < e.hash_tasks {
-                if t == 0 {
-                    lock(&shared.file_hash).update(&e.hash);
-                } else {
-                    lock(&shared.slice_hash).update(&e.hash);
+        JobKind::Batch(b) => {
+            if t == 0 {
+                let mut fh = lock(&shared.file_hash);
+                for p in &b.pieces {
+                    if !p.hash.is_empty() {
+                        fh.update(&p.hash);
+                    }
+                }
+                return;
+            }
+            if t == 1 {
+                let mut sh = lock(&shared.slice_hash);
+                for p in &b.pieces {
+                    if !p.hash.is_empty() {
+                        sh.update(&p.hash);
+                    }
+                    if p.closes_slice {
+                        let done = std::mem::take(&mut *sh);
+                        lock(&shared.slice_checksums)
+                            .push((done.md5.finalize(), done.crc.finalize()));
+                    }
                 }
                 return;
             }
             let rec = &shared.recovery;
             let groups = rec.groups();
-            let t = t - e.hash_tasks;
-            let c = e.first_block + t / groups;
+            let t = t - HASH_TASKS;
+            let c = b.first_block + t / groups;
             let g = t % groups;
-            // Intersection of this block with the job's byte range.
+            // Intersection of this block with every queued piece.
             let block_start = c * BLOCK_BYTES;
-            let start = e.offset.max(block_start);
-            let end = (e.offset + e.gf.len()).min(block_start + BLOCK_BYTES);
-            if start >= end {
+            let block_end = block_start + BLOCK_BYTES;
+            let parts: Vec<(&Piece, usize, usize)> = b
+                .pieces
+                .iter()
+                .filter_map(|p| {
+                    let start = p.offset.max(block_start);
+                    let end = (p.offset + p.gf.len()).min(block_end);
+                    (start < end).then_some((p, start, end))
+                })
+                .collect();
+            let Some(first) = parts.iter().map(|&(_, s, _)| s).min() else {
                 return;
-            }
-            let src = &e.gf[start - e.offset..end - e.offset];
-            let local = start - block_start;
+            };
+            let last = parts.iter().map(|&(_, _, e)| e).max().unwrap_or(first);
             let rs = g * GROUP..((g + 1) * GROUP).min(rec.count);
             let mut guards: Vec<(usize, MutexGuard<'_, Vec<u8>>)> =
                 rs.map(|r| (r, lock(rec.block(r, c)))).collect();
-            let mut off = 0usize;
-            while off < src.len() {
-                let tile = &src[off..(off + TILE_BYTES).min(src.len())];
-                let lo = local + off;
-                let hi = lo + ((tile.len() + 1) & !1);
+            // One destination tile at a time stays in L1 while every queued
+            // input that overlaps it is accumulated; the input tiles of the
+            // batch stay in L2 across the whole group of recovery slices.
+            let mut ts = block_start + (first - block_start) / TILE_BYTES * TILE_BYTES;
+            while ts < last {
+                let te = ts + TILE_BYTES;
                 for (r, dst) in &mut guards {
-                    gf16::mul_add_table(&mut dst[lo..hi], tile, &e.tables[*r]);
+                    for &(p, start, end) in &parts {
+                        let lo = start.max(ts);
+                        let hi = end.min(te);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let src = &p.gf[lo - p.offset..hi - p.offset];
+                        let dlo = lo - block_start;
+                        let dhi = dlo + ((src.len() + 1) & !1);
+                        gf16::mul_add_table(&mut dst[dlo..dhi], src, &p.tables[*r]);
+                    }
                 }
-                off += tile.len();
+                ts = te;
             }
         }
         JobKind::PacketHashes { recovery_set_id } => {
@@ -458,6 +526,9 @@ fn exec_task(shared: &Shared, job: &Job, t: usize) {
 
 fn run_job(shared: &Shared, job: &Job) {
     loop {
+        if shared.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let t = job.next.fetch_add(1, Ordering::Relaxed);
         if t >= job.n_tasks {
             return;
@@ -515,22 +586,16 @@ impl Pool {
         Self { shared, handles }
     }
 
-    /// Runs a job to completion on the pool and the calling thread.
-    fn run(&self, kind: JobKind) {
+    /// Hands a job to the pool without waiting for it. At most one job may be
+    /// in flight: [`wait`](Self::wait) for the previous one first.
+    fn start(&self, kind: JobKind) -> Option<Arc<Job>> {
         let s = &*self.shared;
         let n_tasks = match &kind {
-            JobKind::Encode(e) => {
-                let blocks = if e.gf.is_empty() {
-                    0
-                } else {
-                    (e.offset + e.gf.len() - 1) / BLOCK_BYTES - e.first_block + 1
-                };
-                e.hash_tasks + blocks * s.recovery.groups()
-            }
+            JobKind::Batch(b) => HASH_TASKS + b.blocks * s.recovery.groups(),
             JobKind::PacketHashes { .. } => s.recovery.count,
         };
         if n_tasks == 0 {
-            return;
+            return None;
         }
         let job = Arc::new(Job {
             kind,
@@ -544,17 +609,32 @@ impl Pool {
             ctl.generation += 1;
             s.work_cv.notify_all();
         }
-        run_job(s, &job);
+        Some(job)
+    }
+
+    /// Completes a started job: the calling thread executes every task no
+    /// worker has picked up yet, then waits for the rest.
+    fn wait(&self, job: &Job) {
+        let s = &*self.shared;
+        run_job(s, job);
         let mut ctl = lock(&s.ctl);
         while job.remaining.load(Ordering::Acquire) > 0 {
             ctl = s.done_cv.wait(ctl).unwrap_or_else(|e| e.into_inner());
         }
         ctl.job = None;
     }
+
+    /// Runs a job to completion on the pool and the calling thread.
+    fn run(&self, kind: JobKind) {
+        if let Some(job) = self.start(kind) {
+            self.wait(&job);
+        }
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.shared.cancel.store(true, Ordering::Relaxed);
         {
             let mut ctl = lock(&self.shared.ctl);
             ctl.shutdown = true;
@@ -581,11 +661,17 @@ pub struct StreamingPar2 {
     overflow: bool,
     slice_idx: usize,
     slice_offset: usize,
-    slice_checksums: Vec<([u8; 16], u32)>,
     /// Carries 1 byte if a chunk ever ends on an odd offset within a slice.
     pending_odd: Option<u8>,
     /// Per-recovery-exponent tables for the current input slice.
     tables: Option<(usize, Arc<[MulTable]>)>,
+    /// Pieces of the batch being filled, in stream order.
+    queue: Vec<Piece>,
+    queued_bytes: usize,
+    /// Queued bytes that trigger handing the batch to the pool.
+    batch_bytes: usize,
+    /// Batch the pool is still encoding, if any.
+    inflight: Option<Arc<Job>>,
 }
 
 impl StreamingPar2 {
@@ -601,12 +687,8 @@ impl StreamingPar2 {
         let plan = Par2Plan::compute(file_size, segment_size, cfg)?;
         let base_name = par2_base_name(&publish_name, file_count);
         let recovery = Recovery::new(plan.slice_size, plan.recovery_slices);
-        // Most tasks one segment can produce (it may straddle one extra block).
-        let seg_blocks = usize::try_from(segment_size)
-            .unwrap_or(usize::MAX)
-            .div_ceil(BLOCK_BYTES)
-            .saturating_add(1);
-        let max_tasks = 2 + recovery.blocks_per_slice.min(seg_blocks) * recovery.groups();
+        // Most tasks one batch can produce.
+        let max_tasks = HASH_TASKS + recovery.blocks_per_slice * recovery.groups();
         let cpus = thread::available_parallelism().map_or(1, |n| n.get());
         // The calling thread also executes tasks, hence `cpus - 1` workers.
         let workers = cpus
@@ -625,7 +707,9 @@ impl StreamingPar2 {
             recovery,
             file_hash: Mutex::new(FileHasher::default()),
             slice_hash: Mutex::new(SliceHasher::default()),
+            slice_checksums: Mutex::new(Vec::with_capacity(plan.input_slices)),
             failed: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
         });
         Some(Self {
             publish_name,
@@ -637,9 +721,20 @@ impl StreamingPar2 {
             overflow: false,
             slice_idx: 0,
             slice_offset: 0,
-            slice_checksums: Vec::with_capacity(plan.input_slices),
             pending_odd: None,
             tables: None,
+            queue: Vec::new(),
+            queued_bytes: 0,
+            batch_bytes: plan
+                .slice_size
+                .saturating_mul(BATCH_SLICES)
+                .min(BATCH_MAX_BYTES)
+                .min(
+                    usize::try_from(cfg.effective_max_ram_bytes() / BATCH_RAM_DIVISOR)
+                        .unwrap_or(usize::MAX),
+                )
+                .max(1),
+            inflight: None,
         })
     }
 
@@ -663,7 +758,45 @@ impl StreamingPar2 {
             let take = remaining_in_slice.min(chunk.len());
             let piece = chunk.split_to(take);
             self.feed_within_slice(piece);
+            if self.queued_bytes >= self.batch_bytes || self.queue.len() >= BATCH_MAX_PIECES {
+                self.submit_batch();
+            }
         }
+    }
+
+    /// Waits for the batch in flight (helping the pool), if any.
+    fn wait_inflight(&mut self) {
+        if let Some(job) = self.inflight.take() {
+            self.pool.wait(&job);
+        }
+    }
+
+    /// Hands the queued pieces to the pool. Batches run strictly one after
+    /// another (the hashers are sequential), so this first waits for the
+    /// previous batch; the caller then goes back to queueing.
+    fn submit_batch(&mut self) {
+        self.wait_inflight();
+        if self.queue.is_empty() {
+            return;
+        }
+        let pieces = std::mem::take(&mut self.queue);
+        self.queued_bytes = 0;
+        let mut first_block = usize::MAX;
+        let mut end_block = 0usize;
+        for p in pieces.iter().filter(|p| !p.gf.is_empty()) {
+            first_block = first_block.min(p.offset / BLOCK_BYTES);
+            end_block = end_block.max((p.offset + p.gf.len() - 1) / BLOCK_BYTES + 1);
+        }
+        let (first_block, blocks) = if first_block == usize::MAX {
+            (0, 0)
+        } else {
+            (first_block, end_block - first_block)
+        };
+        self.inflight = self.pool.start(JobKind::Batch(BatchJob {
+            pieces,
+            first_block,
+            blocks,
+        }));
     }
 
     fn tables(&mut self) -> Arc<[MulTable]> {
@@ -679,25 +812,20 @@ impl StreamingPar2 {
         }
     }
 
+    /// Queues `gf` (at even `offset` of the current input slice) for the
+    /// recovery computation and `hash` for the hashers.
     fn encode(&mut self, gf: Bytes, offset: usize, hash: Bytes) {
         debug_assert!(offset.is_multiple_of(2));
         self.bytes_fed += hash.len() as u64;
+        self.queued_bytes += gf.len();
         let tables = self.tables();
-        self.pool.run(JobKind::Encode(EncodeJob {
-            hash_tasks: if hash.is_empty() { 0 } else { 2 },
-            first_block: offset / BLOCK_BYTES,
+        self.queue.push(Piece {
             gf,
             offset,
-            hash,
             tables,
-        }));
-    }
-
-    fn hash_inline(&mut self, data: &[u8]) {
-        self.bytes_fed += data.len() as u64;
-        let s = &self.pool.shared;
-        lock(&s.file_hash).update(data);
-        lock(&s.slice_hash).update(data);
+            hash,
+            closes_slice: false,
+        });
     }
 
     fn feed_within_slice(&mut self, mut piece: Bytes) {
@@ -725,8 +853,8 @@ impl StreamingPar2 {
 
         if !piece.is_empty() {
             debug_assert_eq!(piece.len(), 1);
-            self.hash_inline(&piece);
             self.pending_odd = Some(piece[0]);
+            self.encode(Bytes::new(), self.slice_offset, piece);
             self.slice_offset += 1;
             // slice_size is a multiple of 4, so slice_offset cannot equal
             // slice_size right after advancing by 1 from an even offset.
@@ -734,10 +862,16 @@ impl StreamingPar2 {
         }
     }
 
+    /// Ends the current input slice after the last queued piece: the slice
+    /// hash task records its checksums when it reaches that piece.
     fn close_slice(&mut self) {
-        let done = std::mem::take(&mut *lock(&self.pool.shared.slice_hash));
-        self.slice_checksums
-            .push((done.md5.finalize(), done.crc.finalize()));
+        if self.queue.is_empty() {
+            self.encode(Bytes::new(), self.slice_offset & !1, Bytes::new());
+        }
+        if let Some(last) = self.queue.last_mut() {
+            debug_assert!(!last.closes_slice);
+            last.closes_slice = true;
+        }
         self.slice_idx += 1;
         self.slice_offset = 0;
     }
@@ -771,19 +905,28 @@ impl StreamingPar2 {
             let off = self.slice_offset - 1;
             self.encode(Bytes::from(vec![last_byte]), off, Bytes::new());
         }
+        // Drain every queued piece before touching the hashers directly.
+        self.submit_batch();
+        self.wait_inflight();
+        self.check_tasks()?;
         if self.slice_offset > 0 {
             let pad = self.plan.slice_size - self.slice_offset;
-            {
+            let done = {
                 let mut sh = lock(&self.pool.shared.slice_hash);
                 sh.md5.update_zeros(pad);
                 update_crc_zeros(&mut sh.crc, pad);
-            }
-            self.close_slice();
+                std::mem::take(&mut *sh)
+            };
+            lock(&self.pool.shared.slice_checksums)
+                .push((done.md5.finalize(), done.crc.finalize()));
+            self.slice_idx += 1;
+            self.slice_offset = 0;
         }
-        if self.slice_checksums.len() != self.plan.input_slices {
+        let slice_checksums = std::mem::take(&mut *lock(&self.pool.shared.slice_checksums));
+        if slice_checksums.len() != self.plan.input_slices {
             return Err(format!(
                 "PAR2 closed {} slices, expected {}",
-                self.slice_checksums.len(),
+                slice_checksums.len(),
                 self.plan.input_slices
             ));
         }
@@ -794,7 +937,7 @@ impl StreamingPar2 {
             file_length: self.expected_size,
             hash_16k: fh.md5_16k.finalize(),
             hash_full: fh.md5_full.finalize(),
-            slice_checksums: std::mem::take(&mut self.slice_checksums),
+            slice_checksums,
         };
         let slice_size = self.plan.slice_size as u64;
         let recovery_set_id = compute_recovery_set_id(slice_size, &file);

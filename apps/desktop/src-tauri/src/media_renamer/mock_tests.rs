@@ -467,6 +467,21 @@ async fn upload_session_proposes_names_without_renaming() {
     Session::identify(&session, &c, &ids)
         .await
         .expect("identify");
+    // no audio language in these files: nothing is uploadable yet
+    let views = session.lock().await.views();
+    assert!(
+        views
+            .iter()
+            .all(|v| v.status == Status::Error && v.problem.as_deref() == Some("no_language")),
+        "{views:#?}"
+    );
+    for v in &views {
+        session
+            .lock()
+            .await
+            .set_languages(v.id, vec!["spa".into()])
+            .expect("languages");
+    }
     let views = session.lock().await.views();
     assert!(
         views.iter().all(|v| v.status == Status::Ready),
@@ -476,13 +491,13 @@ async fn upload_session_proposes_names_without_renaming() {
     let s = session.lock().await;
     let dune = views.iter().find(|v| v.title == "Dune").expect("dune");
     let plan = s.upload_plan(dune.id).expect("dune plan");
-    assert_eq!(plan.title, "Dune (2021) [tmdbid=438631] (0,00 G)");
+    assert_eq!(plan.title, "Dune (2021) [tmdbid=438631] [spa] (0,00 G)");
     assert!(plan.folder.is_empty());
     assert_eq!(
         plan.files,
         vec![(
             root.join("Dune.2021.1080p.mkv"),
-            "Dune (2021) [tmdbid=438631] (0,00 G).mkv".to_string()
+            "Dune (2021) [tmdbid=438631] [spa] (0,00 G).mkv".to_string()
         )]
     );
 
@@ -505,7 +520,7 @@ async fn upload_session_proposes_names_without_renaming() {
     assert_eq!(
         plan.title,
         format!(
-            "{} - 01x03 - ...And the Bag's in the River (0,00 G)",
+            "{} - 01x03 - ...And the Bag's in the River [spa] (0,00 G)",
             plan.folder[0]
         )
     );
@@ -513,8 +528,8 @@ async fn upload_session_proposes_names_without_renaming() {
     assert_eq!(
         names,
         vec![
-            "01x03 - ...And the Bag's in the River (0,00 G).mkv",
-            "01x03 - ...And the Bag's in the River (0,00 G).spa.srt"
+            "01x03 - ...And the Bag's in the River [spa] (0,00 G).mkv",
+            "01x03 - ...And the Bag's in the River [spa] (0,00 G).spa.srt"
         ]
     );
     drop(s);

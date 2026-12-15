@@ -13,6 +13,7 @@ export function installMocks() {
   const q = new URLSearchParams(location.search);
   const forced = q.get("state");
   let joined = !q.has("setup");
+  let coordUrl = "https://coord.example";
   let sourceOk = joined;
   let destOk = joined;
   let paused = forced === "paused";
@@ -50,7 +51,7 @@ export function installMocks() {
   // «Renombrador multimedia»: a small in-memory session with sample items;
   // the «Subir» tab has its own list (`scope: "upload"`).
   const mr = renamerMock();
-  const mrUpload = renamerMock();
+  const mrUpload = renamerMock(true);
   const uploadsMock = uploadMock(mrUpload, () => joined, q.get("upload"));
   const t0 = Date.now();
   mockIPC((cmd, args) => {
@@ -59,6 +60,7 @@ export function installMocks() {
       return (a.scope === "upload" ? mrUpload : mr)(cmd, a);
     }
     if (cmd.startsWith("up_")) return uploadsMock(cmd, (args ?? {}) as Record<string, unknown>);
+    if (cmd.startsWith("rq_")) return requestsMock(cmd, (args ?? {}) as Record<string, unknown>, () => joined, q.get("requests"));
     const el = (Date.now() - t0) / 1000;
     const now = Math.floor(Date.now() / 1000);
     switch (cmd) {
@@ -85,7 +87,7 @@ export function installMocks() {
         return {
           alldebrid_configured: sourceOk, source: cfg.source, source_configured: sourceOk, destination_configured: destination, coordinator_joined: joined,
           upload_from_link: sourceOk, upload_from_nzb: destination,
-          keyring_available: true, coordinator_url: joined ? "https://coord.example" : null, default_coordinator_url: "https://coord.example",
+          keyring_available: true, coordinator_url: joined ? coordUrl : null, default_coordinator_url: "https://coord.example",
           worker_running: running && destination, worker_error: forced === "problem" ? "worker: usenet: authentication failed (481): Authentication failed" : null,
           worker_job: active ? { total_bytes: total, total_segments: 6556, bytes_downloaded: 0, bytes_uploaded: 0, bytes_confirmed: Math.min(total, 1.9e9 + el * 76e6), segments_confirmed: 0, segments_skipped: 0, post_retries: 0, connections_open: 30 } : null,
           current_file: active ? "Sintel.2010.2160p.mkv" : null,
@@ -94,7 +96,7 @@ export function installMocks() {
           language: cfg.language, setup_complete: joined && sourceOk && destination,
           bytes_down_total: down, bytes_up_total: up,
           connections_open: active ? 30 : 0, connections_max: 30,
-          app_version: "0.1.22", update_available: null, update_required_version: null,
+          app_version: "0.1.31", update_available: null, update_required_version: null,
           checker_profile: checkerProfile?.name ?? null,
           usenet_accounts: profiles.map((p) => ({
             name: p.name, host: p.host, role: p.role ?? null, enabled: p.enabled !== false, connections: conns(p), ready: true,
@@ -129,6 +131,12 @@ export function installMocks() {
       case "set_manual_pause": paused = (args as { paused: boolean }).paused; return null;
       case "reset_upload_cap": sinceReset = 0; up = 0; return null;
       case "coordinator_join": joined = true; running = true; return "w1";
+      case "coordinator_set_url": {
+        const url = (args as { url: string }).url;
+        if (url.includes("otro")) throw "coordinator: unauthorized (401)";
+        coordUrl = url;
+        return null;
+      }
       case "coordinator_leave": joined = false; running = false; return null;
       case "worker_start": running = true; return null;
       case "worker_stop": running = false; return null;
@@ -137,7 +145,7 @@ export function installMocks() {
   });
 }
 
-function renamerMock() {
+function renamerMock(upload = false) {
   type Item = Record<string, unknown> & { id: number; status: string; proposed: string | null; original: string };
   const det = (v: string, a: string) => ({ source: "native", video_format: v, resolution: v === "2160p" ? "3840x2160" : "1920x1080", video_codec: "h265", hdr: v === "2160p" ? "HDR10" : "", audio: [{ codec: a, channels: "6ch", language: "spa" }], size: 4.2e9 });
   const cand = (id: string, title: string, year: number, score: number, kind = "movie") => ({ provider: kind === "tv" ? "tvdb" : "tmdb", kind, id, title, original_title: title, year, overview: "", has_poster: true, score, tmdb_id: kind === "tv" ? "" : id, tvdb_id: kind === "tv" ? id : "", release_date: `${year}-01-01` });
@@ -169,12 +177,25 @@ function renamerMock() {
     switch (cmd) {
       // `localStorage["mock.dialog"]` (a JSON list) picks other paths
       case "plugin:dialog|open": return JSON.parse(localStorage.getItem("mock.dialog") ?? '["/Users/demo/Descargas"]');
-      case "mr_scan": if (!items.length) items = sample(); return state();
+      case "mr_scan":
+        if (!items.length) {
+          items = sample();
+          // «Subir»: a file whose audio language is unknown must be typed in
+          if (upload)
+            items.push({ id: 5, kind: "movie", folder: "/Users/demo/Descargas", original: "Colision.2026.2160p.mkv", proposed: "Colisión (2026) [tmdbid=1571955] 4k HDR10 [Atmos] [6ch] (h265).mkv", moves: [], title: "Colisión", year: 2026, season: -1, episodes: [], details: { ...det("2160p", "EAC3"), audio: [{ codec: "EAC3", channels: "6ch", language: "" }] }, candidates: [], chosen: cand("1571955", "Colisión", 2026, 1), auto_chosen: true, status: "error", problem: "no_language" });
+        }
+        return state();
       case "mr_clear": items = []; undo = []; return state();
       case "mr_remove": items = items.filter((i) => !(a.ids as number[]).includes(i.id)); return state();
       case "mr_choose": {
         const c = a.candidate as Record<string, unknown>;
         for (const i of items) if ((a.ids as number[]).includes(i.id)) Object.assign(i, { chosen: c, auto_chosen: false, status: "ready", proposed: `${c.title} (${c.year})/${c.title} (${c.year}) 1080p DTS.mkv` });
+        return state();
+      }
+      case "mr_set_languages": {
+        const langs = a.languages as string[];
+        const i = items.find((x) => x.id === a.id);
+        if (i && langs.length) Object.assign(i, { status: "ready", problem: null, details: { ...(i.details as object), audio: langs.map((l) => ({ codec: "", channels: "", language: l })) } });
         return state();
       }
       case "mr_set_kind": { const i = items.find((x) => x.id === a.id); if (i) Object.assign(i, { kind: a.kind, chosen: null, status: "unidentified", proposed: null }); return state(); }
@@ -330,3 +351,52 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
     }
   };
 }
+
+/** «Peticiones»: a few requests; `?requests=unauthorized` acts as an unknown worker. */
+function requestsMock(cmd: string, a: Record<string, unknown>, joined: () => boolean, scenario: string | null) {
+  const st = requestsState;
+  if (!joined()) throw "requests_not_joined";
+  if (scenario === "unauthorized") throw "requests_unauthorized";
+  switch (cmd) {
+    case "rq_me": return { label: "zeta", uploader: true };
+    case "rq_list": {
+      const q = a.query as { status?: string; kind?: string; q?: string; tmdb?: number[]; offset?: number };
+      const statuses = q.status === "done" ? ["done"] : q.status === "in_progress" ? ["in_progress"] : ["pending", "approved", "in_progress"];
+      const items = st.items
+        .filter((r) => statuses.includes(r.status))
+        .filter((r) => !q.kind || r.type === q.kind)
+        .filter((r) => !q.q || (r.title ?? "").toLowerCase().includes(q.q.toLowerCase()))
+        .filter((r) => !q.tmdb?.length || q.tmdb.includes(r.tmdb_id))
+        .sort((x, y) => y.votes - x.votes);
+      return structuredClone({ total: items.length, items: items.slice(q.offset ?? 0, (q.offset ?? 0) + 200) });
+    }
+    case "rq_set_status": {
+      const r = st.items.find((x) => x.id === a.id);
+      if (!r) throw "requests_not_found";
+      if (r.status === "in_progress" && !r.mine) throw "requests_taken";
+      r.status = a.status as typeof r.status;
+      r.mine = a.status === "in_progress";
+      r.handled_by = a.status === "approved" ? null : "zeta";
+      return null;
+    }
+    default: return null;
+  }
+}
+
+const requestsState = (() => {
+  const now = Math.floor(Date.now() / 1000);
+  type R = { id: number; type: "movie" | "series"; tmdb_id: number; season: number | null; episode: number | null; status: "pending" | "approved" | "in_progress" | "done"; votes: number; title: string; year: number; poster: string | null; note: string | null; handled_by: string | null; source: string | null; mine: boolean; created_at: number; updated_at: number };
+  const r = (id: number, type: R["type"], tmdb_id: number, title: string, year: number, votes: number, extra: Partial<R> = {}): R => ({
+    id, type, tmdb_id, season: null, episode: null, status: "pending", votes, title, year, poster: null, note: null, handled_by: null, source: null, mine: false, created_at: now - id * 3600, updated_at: now - id * 600, ...extra,
+  });
+  return {
+    items: [
+      r(1, "movie", 693134, "Dune: Parte dos", 2024, 14, { status: "approved" }),
+      r(2, "series", 136315, "The Bear", 2022, 9, { season: 3 }),
+      r(3, "movie", 348, "Alien, el octavo pasajero", 1979, 6, { status: "in_progress", handled_by: "kiko88" }),
+      r(4, "series", 1399, "Juego de tronos", 2011, 4, { season: 2, episode: 5, status: "in_progress", handled_by: "zeta", mine: true }),
+      r(5, "movie", 603, "Matrix", 1999, 0, { source: "Moria", note: "Enlaces caídos" }),
+      r(6, "movie", 27205, "Origen", 2010, 3, { status: "done", handled_by: "n0va" }),
+    ],
+  };
+})();

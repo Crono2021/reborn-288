@@ -156,17 +156,49 @@ sale de `X-Forwarded-For` con `REBORN_TRUST_PROXY=true`. Respuestas con
 | `t=get` | `id` | el NZB (`application/x-nzb`) |
 
 Comunes: `cat` (lista separada por comas), `limit` (máx. 100) y `offset`.
-`q` busca dentro del título de TMDB (sin distinguir mayúsculas). Una búsqueda
+`q` busca dentro del título (de TMDB o, si TMDB no lo conoce, del catálogo;
+sin distinguir mayúsculas). Una búsqueda
 que solo usa identificadores que no indexamos (`imdbid`, `tvdbid`…) devuelve
 cero resultados.
 
 Categorías según la calidad: películas `2000` (`2030` SD, `2040` HD/720p/1080p,
 `2045` 4K) y series `5000` (`5030`, `5040`, `5045`). Cada resultado lleva los
-atributos `newznab:attr` `category`, `size`, `tmdbid`, `season`, `episode`,
-`tvtitle` (nombre del episodio, si TMDB ya lo dio), `year`, `language` (audio,
-códigos ISO 639-2 separados por comas; el `esp` del catálogo se publica como
-`spa`) y `resolution` (calidad). El título se compone con TMDB:
-`Nombre (Año) S02E08 1080p [spa,eng]`; sin datos de TMDB, `TMDB <id>`.
+atributos `newznab:attr` `category`, `size`, `tmdbid`, `metasource`, `season`,
+`episode`, `tvtitle` (nombre del episodio, si TMDB ya lo dio), `year`,
+`language` (audio, códigos ISO 639-2 separados por comas; el `esp` del catálogo
+se publica como `spa`) y `resolution` (calidad). El título se compone así:
+`Nombre (Año) S02E08 1080p [spa,eng]`; sin ningún dato, `TMDB <id>`.
+
+### Títulos que no están en TMDB (`metasource`)
+
+Casi todo el catálogo usa ids de TMDB, pero algunos títulos (sobre todo
+recopilaciones de series antiguas, p. ej. «Looney Tunes» o «Fantomas») llevan
+un **id propio que no existe en TMDB**. Ese número puede coincidir con otro
+título distinto de TMDB: **no lo busquéis allí**. Nombre, año, sinopsis y
+portada vienen de nuestro catálogo y son los buenos.
+
+| `metasource` | Significado |
+|---|---|
+| `tmdb` | `tmdbid` es un id de TMDB; se puede consultar TMDB. |
+| `catalog` | `tmdbid` es un id propio; usad el título, el año y la temporada/episodio del resultado y no consultéis TMDB. |
+| (ausente) | aún no hay datos de ese título. |
+
+```xml
+<title>Cálico Electrónico (2004) S01E06 HD [spa]</title>
+<newznab:attr name="tmdbid" value="60712"/>
+<newznab:attr name="metasource" value="catalog"/>
+<newznab:attr name="season" value="S01"/>
+<newznab:attr name="episode" value="E06"/>
+<newznab:attr name="year" value="2004"/>
+```
+
+```xml
+<newznab:attr name="tmdbid" value="1399"/>
+<newznab:attr name="metasource" value="tmdb"/>
+```
+
+En resumen: **consultad TMDB solo si `metasource` (o `meta_source` en las
+listas JSON) es `tmdb`.**
 
 Con un comprobador de Omicron visto en las últimas 24 h, la búsqueda y
 `t=get` sirven sólo NZB en estado `verified`. En ausencia de comprobadores
@@ -205,13 +237,24 @@ Parámetros: `type=movie|series` (obligatorio; se acepta `tv`), `limit`
             "overview": "…", "poster": "https://image.tmdb.org/t/p/w342/….jpg",
             "release_date": "2004-12-18", "added_at": 1764950400, "nzbs": 3,
             "season": 3, "episode": 1, "episode_name": "…", "air_date": "…",
-            "grabs": 12}]}
+            "grabs": 12, "meta_source": "tmdb"}]}
 ```
 
 `season`, `episode`, `episode_name` y `air_date` solo van en series: el
 episodio más reciente añadido (`recent`, `popular`) o emitido (`new`).
 `grabs` solo va en `popular`. Los campos de TMDB son `null` hasta que el
 coordinador los obtiene.
+
+`meta_source` indica de dónde salen `title`, `year`, `overview`, `poster` y
+`release_date`. Con `tmdb`, `tmdbid` es un id de TMDB. Con `catalog`, TMDB no
+conoce ese id (es propio del catálogo, ver `metasource` arriba): mostrad esos
+campos tal cual y no consultéis TMDB. Con `null`, aún no hay datos.
+
+```json
+{"tmdbid": 82442, "type": "series", "title": "La Taxista", "year": 2018,
+ "poster": "https://image.tmdb.org/t/p/w342/zZZqTvwSTqXDxBr6oqCRashDYUN.jpg",
+ "release_date": "2018-09-17", "meta_source": "tmdb", "…": "…"}
+```
 
 Descargas: se cuenta como mucho una por IP, NZB y día (la comprobación es en
 memoria y no se guarda la IP); en la base solo hay recuentos diarios anónimos

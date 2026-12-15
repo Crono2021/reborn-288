@@ -1441,7 +1441,13 @@ async fn flush_planned(
     for ((mut job, _), rec) in batch.into_iter().zip(planned) {
         job.message_id = rec.message_id;
         let waited = std::time::Instant::now();
-        if job_tx.send(job).await.is_err() {
+        // Posters stop on cancel without closing the queue: a full queue
+        // would block this send forever (e.g. with a throttled upload).
+        let sent = tokio::select! {
+            r = job_tx.send(job) => r.is_ok(),
+            _ = ctx.stop.cancelled() => false,
+        };
+        if !sent {
             return Err(TransferError::Cancelled);
         }
         if let Some(split) = &ctx.cfg.split {
@@ -1815,7 +1821,13 @@ async fn read_loop(
                         snapshot,
                         _permit: permit,
                     };
-                    if job_tx.send(job).await.is_err() {
+                    // Posters stop on cancel without closing the queue: a full queue
+                    // would block this send forever (e.g. with a throttled upload).
+                    let sent = tokio::select! {
+                        r = job_tx.send(job) => r.is_ok(),
+                        _ = ctx.stop.cancelled() => false,
+                    };
+                    if !sent {
                         return Err(TransferError::Cancelled);
                     }
                     continue;
@@ -1861,7 +1873,13 @@ async fn read_loop(
                     _permit: permit,
                 };
                 let waited = std::time::Instant::now();
-                if job_tx.send(job).await.is_err() {
+                // Posters stop on cancel without closing the queue: a full queue
+                // would block this send forever (e.g. with a throttled upload).
+                let sent = tokio::select! {
+                    r = job_tx.send(job) => r.is_ok(),
+                    _ = ctx.stop.cancelled() => false,
+                };
+                if !sent {
                     return Err(TransferError::Cancelled);
                 }
                 if let Some(split) = &ctx.cfg.split {

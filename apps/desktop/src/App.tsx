@@ -7,11 +7,12 @@ import type { FixTarget } from "./lib/errors";
 import { ipc, isWeb, onAuthenticationRequired, webLogin, webLogout, webSession, type Overview } from "./lib/ipc";
 import Dashboard from "./pages/Dashboard";
 import MediaRenamer from "./pages/MediaRenamer";
+import Requests from "./pages/Requests";
 import SettingsSheet from "./pages/SettingsSheet";
 import Upload from "./pages/Upload";
 import Setup from "./pages/Setup";
 
-type Tab = "collaborate" | "upload" | "renamer";
+type Tab = "collaborate" | "upload" | "requests" | "renamer";
 
 /** Top tab bar: the collaboration flow, uploading your own files and the
  * independent media renamer, plus the global settings. */
@@ -33,7 +34,7 @@ function Tabs({
   onSettings: () => void;
 }) {
   const { t } = useTranslation();
-  const tabs: Tab[] = isWeb() ? ["collaborate"] : ["collaborate", "upload", "renamer"];
+  const tabs: Tab[] = isWeb() ? ["collaborate"] : ["collaborate", "upload", "requests", "renamer"];
   return (
     <nav className="sticky top-0 z-30 border-b border-line bg-card/90 backdrop-blur">
       <div className="mx-auto flex w-full max-w-6xl items-center gap-1 px-4 py-1.5 sm:px-6" role="tablist">
@@ -186,6 +187,7 @@ export default function App() {
   let body;
   if (tab === "renamer" && !isWeb()) body = <MediaRenamer onSettings={openSettings} settingsVersion={settingsVersion} />;
   else if (tab === "upload" && !isWeb()) body = <Upload ov={ov} onSettings={openSettings} settingsVersion={settingsVersion} />;
+  else if (tab === "requests" && !isWeb()) body = <Requests />;
   else if (setup)
     body = (
       <Setup

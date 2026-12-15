@@ -6,12 +6,12 @@
 // When joined, supported metadata is shared after duplicate checking.
 // Items may also come from an AllDebrid link or an NZB: their files are
 // streamed to Usenet while uploading, never downloaded to disk.
-import { AlertTriangle, Archive, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, Hand, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Notice, Section } from "../components/ui";
 import type { FixTarget } from "../lib/errors";
-import { formatBytes, ipc, onFileDrop, pickPaths, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type ArchiveKind, type RemoteAddReport, type RemoteOrigin, type RenamerState, type ScanMode, type UsenetProfile } from "../lib/ipc";
+import { answersRequest, formatBytes, formatSpeed, ipc, onFileDrop, pickPaths, requests, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type ArchiveKind, type RemoteAddReport, type RemoteOrigin, type RenameItem, type RenamerState, type RequestItem, type ScanMode, type UsenetProfile } from "../lib/ipc";
 import { cx, errorText, ItemSheet, matchLine, StatusBadge, techLine, useProblem } from "./MediaRenamer";
 
 const ACCOUNT_KEY = "reborn.upload.account";
@@ -134,6 +134,36 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
     setSelected((s) => new Set([...s].filter((id) => items.some((i) => i.id === id))));
   }, [items]);
 
+  // Open requests on the request site for the identified titles (TMDB ids).
+  // Without access to the site (not joined, no nick…) there are simply none.
+  const [openRequests, setOpenRequests] = useState<RequestItem[]>([]);
+  const tmdbKey = useMemo(
+    () => [...new Set(items.map((i) => Number(i.chosen?.tmdb_id)).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b).join(","),
+    [items],
+  );
+  useEffect(() => {
+    if (!tmdbKey) {
+      setOpenRequests([]);
+      return;
+    }
+    let alive = true;
+    requests
+      .list({ status: "open", tmdb: tmdbKey.split(",").map(Number) })
+      .then((p) => alive && setOpenRequests(p.items))
+      .catch(() => alive && setOpenRequests([]));
+    return () => {
+      alive = false;
+    };
+  }, [tmdbKey]);
+  const requestsFor = useCallback(
+    (it: RenameItem) => {
+      const tmdb = Number(it.chosen?.tmdb_id);
+      if (!Number.isInteger(tmdb) || tmdb <= 0) return [];
+      return openRequests.filter((r) => answersRequest(r, { kind: it.kind, tmdb, season: it.season, episodes: it.episodes }));
+    },
+    [openRequests],
+  );
+
   async function add(directory: boolean) {
     const paths = await pickPaths(directory).catch(() => null);
     if (paths?.length) await addPaths(paths);
@@ -227,8 +257,12 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
 
   async function doUpload(ids: number[]) {
     setConfirm(null);
+    // requests these uploads answer, taken («En curso») once they are queued
+    const answered = new Map(ids.map((id) => [id, items.find((i) => i.id === id)]).map(([id, it]) => [id as number, it ? requestsFor(it as RenameItem) : []]));
     await run("upload", async () => {
       const r = await uploads.start(ids, chosen || null);
+      const take = new Set(r.started.flatMap((id) => answered.get(id) ?? []).filter((q) => q.status !== "in_progress").map((q) => q.id));
+      await Promise.all([...take].map((id) => requests.setStatus(id, "in_progress").catch(() => {})));
       const failed = r.failed.map(([, code]) => problem(code) ?? code);
       setMessage(
         failed.length
@@ -453,7 +487,8 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
                     })
                   }
                 />
-                <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setOpenId(it.id)}>
+                <div className="min-w-0 flex-1">
+                <button type="button" className="w-full text-left" onClick={() => setOpenId(it.id)}>
                   <div className="flex items-center gap-2">
                     {it.kind === "tv" ? <Tv size={14} className="shrink-0 text-muted" /> : <Clapperboard size={14} className="shrink-0 text-muted" />}
                     <span className="truncate text-[13px] text-muted" title={it.original}>
@@ -462,6 +497,15 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
                     <StatusBadge status={it.status} />
                     {it.origin && <OriginBadge origin={it.origin} />}
                     {it.archive && <ArchiveBadge kind={it.archive} />}
+                    {requestsFor(it).length > 0 && (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-900/60"
+                        title={t("requests.tagTitle")}
+                      >
+                        <Hand size={11} />
+                        {t("requests.tag")}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex items-center gap-2">
                     <ArrowRight size={14} className="shrink-0 text-violet-500" />
@@ -481,6 +525,10 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
                     </div>
                   )}
                 </button>
+                {it.problem === "no_language" && (
+                  <LanguageInput disabled={!!busy} onSave={(langs) => run("languages", () => api.setLanguages(it.id, langs))} />
+                )}
+                </div>
               </li>
             ))}
           </ul>
@@ -505,8 +553,63 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   );
 }
 
+/** Audio languages typed by hand when they could not be detected. */
+function LanguageInput({ disabled, onSave }: { disabled: boolean; onSave: (languages: string[]) => void }) {
+  const { t } = useTranslation();
+  const [value, setValue] = useState("");
+  const langs = value.split(/[,;\s]+/).filter(Boolean);
+  return (
+    <form
+      className="mt-2 flex items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (langs.length) onSave(langs);
+      }}
+    >
+      <input
+        className="h-8 w-48 rounded-md border border-line bg-field px-2 text-[13px]"
+        placeholder={t("upload.languagesPlaceholder")}
+        aria-label={t("upload.languages")}
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+      />
+      <Button type="submit" variant="secondary" className="h-8 px-3 text-xs" disabled={disabled || !langs.length}>
+        {t("upload.setLanguages")}
+      </Button>
+    </form>
+  );
+}
+
+/** Upload speed of each running upload, from consecutive polls (smoothed). */
+function useUploadSpeeds(list: LocalUpload[]): Record<string, number> {
+  const last = useRef(new Map<string, { at: number; bytes: number; speed: number }>());
+  const [speeds, setSpeeds] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const now = Date.now();
+    const next = new Map<string, { at: number; bytes: number; speed: number }>();
+    const out: Record<string, number> = {};
+    for (const u of list) {
+      if (u.state !== "running" || u.paused) continue;
+      const bytes = u.progress.bytes_uploaded;
+      const prev = last.current.get(u.id);
+      let cur = prev ?? { at: now, bytes, speed: 0 };
+      const dt = prev ? (now - prev.at) / 1000 : 0;
+      if (prev && dt >= 0.5) {
+        const inst = Math.max(0, bytes - prev.bytes) / dt;
+        cur = { at: now, bytes, speed: prev.speed ? prev.speed * 0.6 + inst * 0.4 : inst };
+      }
+      next.set(u.id, cur);
+      out[u.id] = cur.speed;
+    }
+    last.current = next;
+    setSpeeds(out);
+  }, [list]);
+  return speeds;
+}
+
 function Uploads({ list, onChange, collaborating }: { list: LocalUpload[]; onChange: () => void; collaborating: boolean }) {
   const { t } = useTranslation();
+  const speeds = useUploadSpeeds(list);
   // Upload waiting for confirmation to pause «Colaborar» before resuming.
   const [resumeId, setResumeId] = useState<string | null>(null);
   async function resume(id: string, confirmed = false) {
@@ -624,6 +727,9 @@ function Uploads({ list, onChange, collaborating }: { list: LocalUpload[]; onCha
                   {u.state === "running" ? `${formatBytes(u.progress.bytes_confirmed)} / ` : ""}
                   {formatBytes(u.total_bytes)}
                 </span>
+                {u.state === "running" && !u.paused && speeds[u.id] !== undefined && (
+                  <span className="tabular-nums">{formatSpeed(speeds[u.id]!)}</span>
+                )}
                 {u.files[0]?.folder.length ? <span className="truncate">{u.files[0].folder.join(" / ")}</span> : null}
               </div>
               {u.manifest_path && <p className="text-[11px] text-muted">{t("upload.list.manifestSaved")}: {u.manifest_path}</p>}

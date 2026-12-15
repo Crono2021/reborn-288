@@ -48,6 +48,8 @@ pub struct MockNntpConfig {
     pub store: StoreMode,
     pub max_connections: usize,
     pub tls: bool,
+    /// With `tls`: support TLS 1.2 and 1.3 but no ChaCha20-Poly1305 suite.
+    pub tls_without_chacha20: bool,
     /// Time the server takes to start answering each `BODY` (backend
     /// storage). Pipelined commands on one connection are served in order,
     /// so this adds up per connection like on a real server.
@@ -65,6 +67,7 @@ impl Default for MockNntpConfig {
             store: StoreMode::Full,
             max_connections: 64,
             tls: false,
+            tls_without_chacha20: false,
             body_delay: std::time::Duration::ZERO,
             group_high: HashMap::new(),
         }
@@ -131,14 +134,23 @@ impl MockNntp {
             let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
                 rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
             );
-            let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![ck.cert.der().clone()], key)
-            .unwrap();
+            let mut provider = rustls::crypto::ring::default_provider();
+            if cfg.tls_without_chacha20 {
+                provider.cipher_suites.retain(|cs| {
+                    !matches!(
+                        cs.suite(),
+                        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                            | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                            | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                    )
+                });
+            }
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![ck.cert.der().clone()], key)
+                .unwrap();
             (
                 Some(tokio_rustls::TlsAcceptor::from(Arc::new(server))),
                 Some(pem),

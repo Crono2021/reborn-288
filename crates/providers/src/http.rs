@@ -1,6 +1,6 @@
 //! Streaming HTTP(S) byte source with Range support detection.
 
-use crate::net_guard::{NetPolicy, check_url, guarded_client};
+use crate::net_guard::{NetPolicy, check_url, guarded_bulk_client};
 use crate::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -36,7 +36,7 @@ pub struct HttpByteSource {
 
 impl HttpByteSource {
     pub fn new(url: Secret, opts: HttpClientOptions) -> Result<Self, SourceError> {
-        let client = guarded_client(opts.policy, USER_AGENT)
+        let client = guarded_bulk_client(opts.policy, USER_AGENT)
             .map_err(|e| SourceError::Unexpected(e.to_string()))?;
         Ok(Self::with_client(client, url, opts.policy))
     }
