@@ -6,7 +6,7 @@
 // makes the destination check fail with a login error; `?rank=low` puts you
 // below the top 50 of the ranking.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { roleDownloads, roleUploads, type WorkerConfig } from "./ipc";
+import { roleDownloads, roleUploads, type DirectDownloadProgress, type WorkerConfig } from "./ipc";
 
 export function installMocks() {
   mockWindows("main");
@@ -96,7 +96,7 @@ export function installMocks() {
           language: cfg.language, setup_complete: joined && sourceOk && destination,
           bytes_down_total: down, bytes_up_total: up,
           connections_open: active ? 30 : 0, connections_max: 30,
-          app_version: "0.1.33", update_available: null, update_required_version: null,
+          app_version: "0.1.34", update_available: null, update_required_version: null,
           checker_profile: checkerProfile?.name ?? null,
           usenet_accounts: profiles.map((p) => ({
             name: p.name, host: p.host, role: p.role ?? null, enabled: p.enabled !== false, connections: conns(p), ready: true,
@@ -260,8 +260,10 @@ function renamerMock(upload = false) {
           : [{ id, kind: "movie", origin, folder: "", original: "a8f3k2j1h9q7.mkv", proposed: "Perfect Days (2023) 1080p EAC3.mkv", moves: [{ from: "a8f3k2j1h9q7.mkv", to: "/b/p", from_name: "a8f3k2j1h9q7.mkv", to_name: "Perfect Days (2023) 1080p EAC3.mkv" }], title: "Perfect Days", year: 2023, season: -1, episodes: [], details: { ...det("1080p", "EAC3"), size: 7.9e9, container_title: "Perfect Days (2023)" }, match_source: "container_title", candidates: [cand("976893", "Perfect Days", 2023, 1)], chosen: cand("976893", "Perfect Days", 2023, 1), auto_chosen: true, status: "ready", problem: null }];
         const archives = a.archives as number;
         if (archive) for (const it of added) it.archive = archive;
+        if (a.needsLanguage) for (const it of added) Object.assign(it, { status: "error", problem: "no_language" });
         if (!a.none) items.push(...added);
-        return { added: a.none ? 0 : added.length, archives, locked: (a.locked as number) ?? 0, state: state() };
+        const added_ids = a.none ? [] : added.map((item) => item.id);
+        return { added: added_ids.length, added_ids, archives, locked: (a.locked as number) ?? 0, state: state() };
       }
       default: return state();
     }
@@ -270,16 +272,17 @@ function renamerMock(upload = false) {
 
 /** «Subir»: uploads advance at ~400 MB/s after a short wait in the queue. */
 function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, joined: () => boolean, scenario: string | null) {
-  type Up = { id: string; title: string; files: { name: string; folder: string[]; size: number }[]; total_bytes: number; started: number; cancelled: boolean; created_at: number; duplicate: boolean; pausedAt?: number; origin?: string | null };
+  type Up = { id: string; title: string; account: string | null; files: { name: string; folder: string[]; size: number }[]; total_bytes: number; started: number; cancelled: boolean; created_at: number; duplicate: boolean; pausedAt?: number; origin?: string | null };
   let list: Up[] = [];
   let n = 0;
+  const downloads = new Map<string, () => void>();
   const view = (u: Up) => {
     const el = ((u.pausedAt ?? Date.now()) - u.started) / 1000;
     const sent = u.duplicate ? 0 : Math.max(0, Math.min(u.total_bytes, (el - 2) * 400e6));
     const state = u.duplicate ? "duplicate" : u.cancelled ? "cancelled" : el < 2 ? "queued" : sent >= u.total_bytes ? "done" : "running";
     const coordinator = state === "done" && joined() ? scenario === "fallback" ? "unsupported" : scenario === "send-failed" ? "failed" : "submitted" : null;
     return {
-      id: u.id, title: u.title, files: u.files, total_bytes: u.total_bytes, state, origin: u.origin ?? null,
+      id: u.id, title: u.title, account: u.account, files: u.files, total_bytes: u.total_bytes, state, origin: u.origin ?? null,
       progress: { total_bytes: u.total_bytes, total_segments: 0, bytes_downloaded: sent, bytes_uploaded: sent, bytes_confirmed: sent, segments_confirmed: 0, segments_skipped: 0, post_retries: 0, connections_open: state === "running" ? 30 : 0 },
       nzb_available: state === "done" && coordinator !== "submitted",
       manifest_path: state === "done" ? `/Users/demo/Library/Application Support/reborn/nzb/${u.title}.manifest.json` : null,
@@ -289,6 +292,11 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
   };
   return (cmd: string, a: Record<string, unknown>) => {
     switch (cmd) {
+      case "up_cancel_direct_download": {
+        const cancel = downloads.get(String(a.downloadId));
+        cancel?.();
+        return !!cancel;
+      }
       case "up_start": {
         const st = mr("mr_state", {}) as { items: { id: number; kind: string; status: string; proposed: string | null; title: string; chosen: { title: string; year: number } | null; details: { size: number }; origin?: string }[] };
         const started: number[] = [];
@@ -300,7 +308,7 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
           const stem = name.replace(/\.[^.]+$/, "");
           const show = it.chosen ? `${it.chosen.title} (${it.chosen.year}) [tvdbid=412]` : it.title;
           const folder = it.kind === "tv" ? [show, "Temporada 2 1080p"] : [];
-          list.push({ id: `u${++n}`, title: it.kind === "tv" ? `${show} - ${stem}` : stem, files: [{ name, folder, size: it.details.size }], total_bytes: it.details.size, started: scenario === "duplicate" ? Date.now() - 10_000 : Date.now(), cancelled: false, created_at: Math.floor(Date.now() / 1000), duplicate: scenario === "duplicate", origin: it.origin ?? null });
+          list.push({ id: `u${++n}`, title: it.kind === "tv" ? `${show} - ${stem}` : stem, account: typeof a.account === "string" ? a.account : null, files: [{ name, folder, size: it.details.size }], total_bytes: it.details.size, started: scenario === "duplicate" ? Date.now() - 10_000 : Date.now(), cancelled: false, created_at: Math.floor(Date.now() / 1000), duplicate: scenario === "duplicate", origin: it.origin ?? null });
           started.push(id);
         }
         return { started, failed, state: mr("mr_remove", { ids: started }) };
@@ -332,7 +340,41 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
           if (/direct-page/i.test(link)) throw "direct_link_not_file";
           if (/direct-size/i.test(link)) throw "direct_size_unknown";
           if (/direct-missing/i.test(link)) throw "direct_link_missing";
-          if (/direct-ranges/i.test(link)) throw "direct_ranges_required";
+          if (/direct-ranges/i.test(link)) {
+            if (!a.allowDownload) throw "direct_ranges_required";
+            const download = a.download as { id: string; progress: { onmessage: (value: DirectDownloadProgress) => void } } | undefined;
+            return new Promise((resolve, reject) => {
+              const total_bytes = 66_000_000_000;
+              let downloaded_bytes = 0;
+              const tick = setInterval(() => {
+                downloaded_bytes = Math.min(downloaded_bytes + 4_000_000_000, total_bytes);
+                download?.progress.onmessage({ downloaded_bytes, total_bytes, bytes_per_second: 10_000_000_000 });
+                if (downloaded_bytes < total_bytes) return;
+                clearInterval(tick);
+                if (download) downloads.delete(download.id);
+                const locked = link.includes("direct-ranges-lock") && a.password !== "pw";
+                const streamed = link.split(/\s+/).some((url) => /\.mkv$/i.test(url))
+                  ? mr("mock_add_remote", { origin: "direct", archives: 0 }) as { added: number; added_ids: number[] }
+                  : { added: 0, added_ids: [] };
+                const saved = mr("mock_add_remote", {
+                  origin: "disk", archive: link.includes("direct-ranges.zip") ? "zip" : "rar", archives: 0,
+                  locked: locked ? 1 : 0, none: locked, needsLanguage: link.includes("direct-ranges-review"),
+                }) as { added: number; added_ids: number[]; state: unknown };
+                resolve({
+                  ...saved,
+                  added: streamed.added + saved.added,
+                  added_ids: [...streamed.added_ids, ...saved.added_ids],
+                  downloaded_ids: saved.added_ids,
+                  downloaded_path: locked ? "/mock/downloads/direct-ranges-lock/" : "/mock/downloads/direct-ranges/",
+                });
+              }, 400);
+              if (download) downloads.set(download.id, () => {
+                clearInterval(tick);
+                downloads.delete(download.id);
+                reject("download_cancelled");
+              });
+            });
+          }
         }
         if (link.includes("bad")) throw a.direct ? "direct_link_invalid" : "unsupported_link";
         // Scenario for the manual-upload UI: first link alone reports a
@@ -343,7 +385,7 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
           return new Promise((ok) => setTimeout(() => ok(complete ? result : { ...result, incomplete: ["Viaje por el Caribe.part1.rar"] }), 900));
         }
         const lockedOut = link.includes("lock") && a.password !== "pw";
-        const archive = a.direct && link.includes(".001") ? "split" : /rar|lock/i.test(link) ? "rar" : undefined;
+        const archive = a.direct && link.includes(".001") ? "split" : /zip/i.test(link) ? "zip" : /rar|lock/i.test(link) ? "rar" : undefined;
         const none = lockedOut || link.includes("7z");
         return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin, archive, archives: link.includes("7z") ? 1 : 0, locked: lockedOut ? 1 : 0, none })), 900));
       }

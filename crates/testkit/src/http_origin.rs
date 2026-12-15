@@ -19,6 +19,10 @@ pub struct FileSpec {
     pub size: u64,
     pub seed: u64,
     pub range_support: bool,
+    /// Advertise byte ranges even if requests are ignored.
+    pub advertise_ranges: bool,
+    /// Explicitly reject Range instead of ignoring it when unsupported.
+    pub reject_ranges: bool,
     pub etag: Option<String>,
     /// Abort the response body after this many bytes, for the next N requests.
     pub fail_after_bytes: Option<u64>,
@@ -40,6 +44,8 @@ impl FileSpec {
             size,
             seed,
             range_support: true,
+            advertise_ranges: false,
+            reject_ranges: false,
             etag: Some(format!("\"{seed:x}-{size:x}\"")),
             fail_after_bytes: None,
             failures_remaining: 0,
@@ -160,7 +166,10 @@ async fn serve(
             st.range_requests.fetch_add(1, Ordering::Relaxed);
             (StatusCode::PARTIAL_CONTENT, s, e + 1)
         }
-        (true, None) if headers.contains_key(header::RANGE) => {
+        (true, None) | (false, _)
+            if headers.contains_key(header::RANGE)
+                && (spec.range_support || spec.reject_ranges) =>
+        {
             return (
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 [(header::CONTENT_RANGE, format!("bytes */{}", spec.size))],
@@ -212,7 +221,7 @@ async fn serve(
         header::CONTENT_TYPE,
         HeaderValue::from_static(spec.content_type),
     );
-    if spec.range_support {
+    if spec.range_support || spec.advertise_ranges {
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }
     if status == StatusCode::PARTIAL_CONTENT {

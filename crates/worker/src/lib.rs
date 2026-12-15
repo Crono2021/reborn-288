@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod coordinated;
+pub(crate) mod direct_download;
 pub mod local_remote;
 pub mod local_upload;
 pub mod nzb_source;

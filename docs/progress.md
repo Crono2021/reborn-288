@@ -393,6 +393,18 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > de secretos. Si no hay llavero, quedan disponibles durante la sesión.
 > Las pruebas usan orígenes HTTP y NNTP simulados con y sin rangos y verifican el SHA-256
 > del vídeo subido desde un enlace simple y desde un RAR por partes.
+> Si un servidor no admite rangos, la app pide confirmación antes de guardar en disco
+> los volúmenes del conjunto. Los archivos completos quedan en la carpeta que muestra
+> la app y se pueden reutilizar si el enlace caduca. El usuario elige si los añade
+> a «Subir» o si pone en cola los vídeos listos en cuanto acabe la descarga, con
+> la cuenta de subida seleccionada. Los que necesitan revisión quedan en la lista.
+> Durante la descarga completa se muestran los bytes guardados, el porcentaje y la
+> velocidad. Cancelar detiene la descarga y elimina la copia parcial. **Simulado**.
+> Los ZIP de un solo archivo, incluidos los ZIP64, se leen por rangos mediante su
+> directorio central. Los vídeos y subtítulos guardados sin compresión ni cifrado
+> se suben desde el ZIP. Si el servidor devuelve el archivo entero, se ofrecen las
+> mismas opciones de descarga y subida que para RAR. **Simulado** con un ZIP64
+> disperso de 66 GB y con ZIP servidos por HTTP de prueba con y sin rangos.
 
 > **«Subir» desde RAR en volúmenes y archivos partidos (2026-12-15)** — **Implementado y
 > simulado; sin validar con servicios reales**: los `.partNN.rar`, `.rar`+`.rNN` y `.001`…

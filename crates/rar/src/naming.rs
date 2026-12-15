@@ -7,6 +7,8 @@ pub enum SetKind {
     Rar,
     /// Plain pieces of one file: `movie.mkv.001`, `movie.mkv.002`…
     Split,
+    /// Single-file ZIP archive.
+    Zip,
 }
 
 /// Files of one set, in volume order.
@@ -37,6 +39,9 @@ fn parse(name: &str) -> Option<(SetKind, String, u32)> {
     let lower = name.to_ascii_lowercase();
     let (stem, ext) = lower.rsplit_once('.')?;
     let base_len = stem.len();
+    if ext == "zip" {
+        return Some((SetKind::Zip, name[..base_len].to_string(), 1));
+    }
     if ext == "rar" {
         if let Some((pre, part)) = stem.rsplit_once(".part")
             && let Some(n) = digits(part)
@@ -93,7 +98,7 @@ pub fn group_volumes(files: &[(usize, String)]) -> Vec<VolumeSet> {
             v.sort();
             let first = match kind {
                 SetKind::Split => v.first().map_or(1, |(n, _)| (*n).min(1)),
-                SetKind::Rar => 1,
+                SetKind::Rar | SetKind::Zip => 1,
             };
             let complete = v
                 .iter()
@@ -167,5 +172,19 @@ mod tests {
         assert!(!sets[0].complete);
         assert!(!is_volume_name("movie.mkv"));
         assert!(is_volume_name("movie.S01"));
+    }
+
+    #[test]
+    fn groups_single_zip_archives() {
+        let sets = group_volumes(&names(&["Pack.ZIP", "Pack.z01", "Other.zip.001"]));
+        assert_eq!(
+            sets,
+            vec![VolumeSet {
+                kind: SetKind::Zip,
+                name: "Pack".into(),
+                volumes: vec![0],
+                complete: true,
+            }]
+        );
     }
 }

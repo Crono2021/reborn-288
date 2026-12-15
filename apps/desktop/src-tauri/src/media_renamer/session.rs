@@ -611,8 +611,9 @@ impl Session {
     /// Adds the videos and subtitles of a remote origin («Subir»): an
     /// AllDebrid link or an NZB, listed by the worker. They are grouped and
     /// parsed like files on disk; their headers come from the listing.
-    /// Returns how many items were added.
-    pub fn add_remote(&mut self, listing: &RemoteListing, mode: ScanMode) -> usize {
+    /// Returns the IDs of the items added by this listing.
+    pub fn add_remote(&mut self, listing: &RemoteListing, mode: ScanMode) -> Vec<u32> {
+        let before = self.items.len();
         let key = reborn_worker::runner::stable_id(&["remote-origin", &listing.origin.key()]);
         // "downloads" is a generic folder: never taken as a title.
         let root = PathBuf::from("/reborn-remote")
@@ -681,7 +682,8 @@ impl Session {
                 e.2.insert(path);
             }
         }
-        self.ingest(folders, &known, mode)
+        self.ingest(folders, &known, mode);
+        self.items[before..].iter().map(|item| item.id).collect()
     }
 
     /// Groups the files of each folder into items, parses their names and
@@ -1545,6 +1547,7 @@ impl Session {
                 .map(|k| match k {
                     reborn_worker::local_remote::ArchiveKind::Rar => "rar".to_string(),
                     reborn_worker::local_remote::ArchiveKind::Split => "split".to_string(),
+                    reborn_worker::local_remote::ArchiveKind::Zip => "zip".to_string(),
                 }),
             folder: first.parent().map(|p| self.shown(p)).unwrap_or_default(),
             original: name_of(first),
@@ -2439,9 +2442,14 @@ mod tests {
             archives: 2,
         };
         let mut s = Session::for_upload();
-        assert_eq!(s.add_remote(&listing, ScanMode::Movies), 2);
+        let added = s.add_remote(&listing, ScanMode::Movies);
+        assert_eq!(added.len(), 2);
+        assert_eq!(
+            added,
+            s.views().iter().map(|view| view.id).collect::<Vec<_>>()
+        );
         // the same link again adds nothing
-        assert_eq!(s.add_remote(&listing, ScanMode::Movies), 0);
+        assert!(s.add_remote(&listing, ScanMode::Movies).is_empty());
 
         let heat = s
             .items

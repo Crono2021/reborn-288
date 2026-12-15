@@ -10,6 +10,7 @@
 //! streamed straight to Usenet like «Colaborar» jobs. Nothing is downloaded
 //! to disk.
 
+pub use crate::direct_download::{DirectDownloadControl, DirectDownloadProgress};
 use crate::nzb_source::{NzbByteSource, NzbFetch};
 use crate::runner::{WorkerContext, WorkerError};
 use futures::future::BoxFuture;
@@ -140,6 +141,7 @@ pub struct RemoteFileRef {
 pub enum ArchiveKind {
     Rar,
     Split,
+    Zip,
 }
 
 impl From<ArchiveKind> for SetKind {
@@ -147,6 +149,7 @@ impl From<ArchiveKind> for SetKind {
         match k {
             ArchiveKind::Rar => SetKind::Rar,
             ArchiveKind::Split => SetKind::Split,
+            ArchiveKind::Zip => SetKind::Zip,
         }
     }
 }
@@ -187,7 +190,7 @@ pub struct RemoteListing {
     /// Videos and subtitles.
     pub files: Vec<RemoteListedFile>,
     /// Archives left out: compressed, incomplete or of a kind that cannot
-    /// be read (`.7z`, `.zip`…).
+    /// be read (for example, `.7z` or a split ZIP).
     pub archives: usize,
     /// Encrypted archives left out because the password is missing or wrong.
     #[serde(default)]
@@ -625,6 +628,70 @@ impl WorkerContext {
         links: &str,
         password: Option<&str>,
     ) -> Result<RemoteListing, WorkerError> {
+        self.list_remote_direct_with_fallback(links, password, false)
+            .await?
+            .0
+            .into_iter()
+            .next()
+            .ok_or_else(|| WorkerError::Other("direct_link_invalid".into()))
+    }
+
+    /// Lists direct links. With approval, archive sets can be saved to disk
+    /// when a server does not honor byte ranges.
+    pub async fn list_remote_direct_with_fallback(
+        &self,
+        links: &str,
+        password: Option<&str>,
+        allow_download: bool,
+    ) -> Result<(Vec<RemoteListing>, Option<PathBuf>), WorkerError> {
+        self.list_remote_direct_controlled(
+            links,
+            password,
+            allow_download,
+            &DirectDownloadControl::default(),
+        )
+        .await
+    }
+
+    pub async fn list_remote_direct_controlled(
+        &self,
+        links: &str,
+        password: Option<&str>,
+        allow_download: bool,
+        control: &DirectDownloadControl,
+    ) -> Result<(Vec<RemoteListing>, Option<PathBuf>), WorkerError> {
+        let (listing, volumes) = tokio::select! {
+            biased;
+            _ = control.cancelled() => Err(crate::direct_download::download_cancelled()),
+            result = self.prepare_remote_direct(links, password, allow_download) => result,
+        }?;
+        let mut listings = vec![listing];
+        let Some(volumes) = volumes else {
+            return Ok((listings, None));
+        };
+        // Let staging finish pending filesystem operations before it removes a partial file.
+        let folder = crate::direct_download::stage_volumes(self, volumes, control).await?;
+        let disk_listings = tokio::select! {
+            biased;
+            _ = control.cancelled() => Err(crate::direct_download::download_cancelled()),
+            result = self.list_disk_archives(std::slice::from_ref(&folder), password) => result,
+        }?;
+        listings.extend(disk_listings);
+        Ok((listings, Some(folder)))
+    }
+
+    async fn prepare_remote_direct(
+        &self,
+        links: &str,
+        password: Option<&str>,
+        allow_download: bool,
+    ) -> Result<
+        (
+            RemoteListing,
+            Option<Vec<crate::direct_download::DownloadVolume>>,
+        ),
+        WorkerError,
+    > {
         let mut urls = BTreeSet::new();
         for raw in links.split_whitespace() {
             let url = url::Url::parse(raw)
@@ -656,9 +723,19 @@ impl WorkerContext {
         let mut candidate_sources = BTreeMap::new();
         for (i, &url) in urls.iter().enumerate() {
             let source = self.direct_source(&client, url);
-            let opened = self
+            let opened = match self
                 .open_direct_range(source.as_ref(), 0, 1, LIST_ATTEMPTS)
-                .await?;
+                .await
+            {
+                Err(WorkerError::Source(SourceError::Changed)) => self
+                    .with_retries(LIST_ATTEMPTS, || source.open(0))
+                    .await
+                    .map_err(|error| match error {
+                        WorkerError::Source(error) => Self::map_direct_source_error(error),
+                        other => other,
+                    })?,
+                result => result?,
+            };
             let size = opened
                 .validators
                 .size
@@ -673,14 +750,6 @@ impl WorkerContext {
                 .unwrap_or_default();
             let class = classify(&name);
             if class == FileClass::Archive {
-                if size > 1 {
-                    let range = self
-                        .open_direct_range(source.as_ref(), 1, 2, LIST_ATTEMPTS)
-                        .await?;
-                    if !range.range_supported || range.start_offset != 1 {
-                        return Err(WorkerError::Other("direct_ranges_required".into()));
-                    }
-                }
                 candidates.push((i, name.clone()));
                 candidate_sources.insert(i, (name, size, source));
                 continue;
@@ -715,6 +784,47 @@ impl WorkerContext {
                 media,
             });
         }
+        let sets = reborn_rar::group_volumes(&candidates);
+        let complete: BTreeSet<usize> = sets
+            .iter()
+            .filter(|s| s.complete)
+            .flat_map(|s| s.volumes.iter().copied())
+            .collect();
+        let mut range_failure = false;
+        for (i, (_, size, source)) in &candidate_sources {
+            if !complete.contains(i) || *size <= 1 {
+                continue;
+            }
+            match self
+                .open_direct_range(source.as_ref(), 1, 2, LIST_ATTEMPTS)
+                .await
+            {
+                Ok(range) if range.range_supported && range.start_offset == 1 => {}
+                Ok(_) | Err(WorkerError::Source(SourceError::Changed)) => range_failure = true,
+                Err(error) => return Err(error),
+            }
+        }
+        if range_failure && !allow_download {
+            return Err(WorkerError::Other("direct_ranges_required".into()));
+        }
+        let volumes = if range_failure {
+            let volumes = candidate_sources
+                .iter()
+                .filter(|(i, _)| complete.contains(i))
+                .map(
+                    |(_, (name, size, source))| crate::direct_download::DownloadVolume {
+                        name: name.clone(),
+                        size: *size,
+                        source: source.clone(),
+                    },
+                )
+                .collect();
+            candidates.retain(|(i, _)| !complete.contains(i));
+            candidate_sources.retain(|i, _| !complete.contains(i));
+            Some(volumes)
+        } else {
+            None
+        };
         if !candidates.is_empty() {
             let sources_for_open = candidate_sources;
             let open: OpenVolume<'_> = Box::new(move |i| {
@@ -751,7 +861,7 @@ impl WorkerContext {
             self.secrets
                 .set_job_secret(&secret_ref, &reborn_core::Secret::new(urls.join("\n")))?;
         }
-        Ok(listing)
+        Ok((listing, volumes))
     }
 
     /// Usenet account NZB articles are read from, plus the other download
@@ -804,7 +914,7 @@ impl WorkerContext {
             .iter()
             .flat_map(|s| s.volumes.iter().copied())
             .collect();
-        // .7z, .zip, .7z.001…: not readable
+        // Unsupported formats such as .7z and split ZIP volumes.
         listing.archives += candidates
             .iter()
             .filter(|(id, _)| !grouped.contains(id))
@@ -827,6 +937,7 @@ impl WorkerContext {
             let kind = match set.kind {
                 SetKind::Rar => ArchiveKind::Rar,
                 SetKind::Split => ArchiveKind::Split,
+                SetKind::Zip => ArchiveKind::Zip,
             };
             let archive =
                 match Archive::open(set.kind, volumes, password.as_deref(), &set.name).await {
@@ -846,12 +957,15 @@ impl WorkerContext {
                     }
                 };
             if remember_password
+                && kind != ArchiveKind::Zip
                 && let Some(p) = &password
                 && archive.members.iter().any(|m| m.encrypted)
             {
                 let key = archive_secret(&listing.origin, &first);
                 let secret = reborn_core::Secret::new(p.clone());
-                let _ = if matches!(listing.origin, RemoteOrigin::Direct { .. }) {
+                let staged_disk = matches!(&listing.origin, RemoteOrigin::Disk { root }
+                    if root.starts_with(self.paths.data_dir.join("direct-downloads")));
+                let _ = if matches!(listing.origin, RemoteOrigin::Direct { .. }) || staged_disk {
                     self.secrets.set_job_secret(&key, &secret)
                 } else {
                     self.secrets.set(&key, &secret)
