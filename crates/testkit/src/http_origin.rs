@@ -27,6 +27,8 @@ pub struct FileSpec {
     pub throttle_bps: u64,
     /// `Content-Disposition` header value to send, if any.
     pub content_disposition: Option<String>,
+    /// Require this exact `User-Agent` when serving the file.
+    pub expected_user_agent: Option<&'static str>,
 }
 
 impl FileSpec {
@@ -40,6 +42,7 @@ impl FileSpec {
             failures_remaining: 0,
             throttle_bps: 0,
             content_disposition: None,
+            expected_user_agent: None,
         }
     }
 }
@@ -128,6 +131,14 @@ async fn serve(
         }
         snapshot
     };
+    if let Some(expected) = spec.expected_user_agent
+        && headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            != Some(expected)
+    {
+        return (StatusCode::BAD_REQUEST, "unexpected User-Agent").into_response();
+    }
     let (status, start, end) = match (spec.range_support, parse_range(&headers, spec.size)) {
         (true, Some((s, e))) => {
             st.range_requests.fetch_add(1, Ordering::Relaxed);

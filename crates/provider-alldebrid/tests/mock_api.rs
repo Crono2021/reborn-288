@@ -78,7 +78,9 @@ async fn account_restrictions_stop_the_worker() {
 async fn resolves_hoster_link_and_streams() {
     let m = AllDebridMock::start().await;
     let o = HttpOrigin::start().await;
-    let url = o.add("dl1", FileSpec::new(50_000, 5));
+    let mut file = FileSpec::new(50_000, 5);
+    file.expected_user_agent = Some("JDownloader 49866");
+    let url = o.add("dl1", file);
     m.add_link(
         "https://hoster.example/f/1",
         MockLink {

@@ -27,7 +27,7 @@
 
 use async_trait::async_trait;
 use reborn_core::Secret;
-use reborn_providers::http::{HttpByteSource, USER_AGENT, retry_after_secs};
+use reborn_providers::http::{HttpByteSource, retry_after_secs};
 use reborn_providers::net_guard::{NetPolicy, guarded_bulk_client};
 use reborn_providers::{
     ByteSource, OpenedStream, ResolvedLink, SourceError, SourceFile, SourceProvider,
@@ -42,6 +42,9 @@ use std::time::{Duration, Instant};
 /// and `open_file`. Expired URLs are refreshed transparently on 404/410.
 const UNLOCK_CACHE_TTL: Duration = Duration::from_secs(8 * 60);
 const UNLOCK_CACHE_MAX: usize = 64;
+
+// JDownloader's AllDebrid plugin sends "JDownloader " followed by its SVN revision.
+const ALLDEBRID_USER_AGENT: &str = "JDownloader 49866";
 
 pub const DEFAULT_BASE_URL: &str = "https://api.alldebrid.com";
 
@@ -344,7 +347,7 @@ impl AllDebridClient {
         reborn_providers::net_guard::check_url(&base, cfg.policy)
             .map_err(|e| SourceError::Blocked(e.to_string()))?;
         // The same client downloads the unlocked files.
-        let http = guarded_bulk_client(cfg.policy, USER_AGENT)
+        let http = guarded_bulk_client(cfg.policy, ALLDEBRID_USER_AGENT)
             .map_err(|e| SourceError::Unexpected(e.to_string()))?;
         Ok(Self {
             http,
