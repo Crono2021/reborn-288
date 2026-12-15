@@ -1,6 +1,6 @@
 [package]
 name = "reborn-desktop"
-version = "0.1.31"
+version = "0.1.32"
 description = "reborn desktop worker"
 edition = "2024"
 license = "GPL-3.0-or-later"
