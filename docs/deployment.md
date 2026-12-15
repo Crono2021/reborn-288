@@ -115,18 +115,54 @@ en el host, basta con el bind predeterminado. Consulta la
 
 ## Binarios para una versión (release)
 
-El workflow *Build artifacts* (`.github/workflows/build.yml`) compila de forma
-reproducible toda la matriz desde la misma revisión:
+Todos los paquetes de una release se compilan desde el mismo commit:
 
 - **Linux (x64 y ARM64)**: CLI (`reborn-cli_<versión>_linux-{x64,arm64}.tar.gz`)
   y app de escritorio (`reborn-desktop_<versión>_linux-{x64,arm64}.{AppImage,deb}`).
 - **Windows (x64)**: CLI (`reborn-cli_<versión>_windows-x64.zip`)
   e instalador NSIS (`reborn-desktop_<versión>_windows-x64-setup.exe`).
-- **macOS (Apple Silicon e Intel cruzado)**: job en `macos-latest` que reutiliza
-  `scripts/build-macos.sh` y genera `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`
-  y `reborn-desktop_<versión>_macos-{arm64,x64}.dmg`. El mismo script sigue
-  disponible para compilación local en un Mac (`--skip-desktop` compila sólo la
-  CLI; `--out <dir>` cambia el directorio de salida).
+- **macOS (Apple Silicon e Intel cruzado)**: `scripts/build-macos.sh` se ejecuta
+  en el Mac y genera `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`,
+  `reborn-desktop_<versión>_macos-{arm64,x64}.dmg` y `SHA256SUMS-macos.txt`.
+  `--skip-desktop` compila sólo la CLI y `--out <dir>` cambia el directorio de salida.
+
+Al subir la etiqueta `v<versión>`, *Build artifacts* (`.github/workflows/build.yml`)
+compila Linux y Windows. Desde un checkout limpio de esa etiqueta en el Mac,
+exporta la misma clave pública `REBORN_UPDATE_PUBKEY` de GitHub y compila en
+paralelo. Si el push de la etiqueta no inicia la compilación, lánzala con
+`gh workflow run build.yml --ref "$tag"` tras definir `tag` como en el ejemplo.
+
+```bash
+tag=v0.1.34                        # Sustituir por la etiqueta de la release
+version=${tag#v}
+macos_commit=$(git rev-parse "refs/tags/$tag^{commit}")
+test "$(git rev-parse HEAD)" = "$macos_commit" || exit 1
+bash scripts/build-macos.sh
+
+macos_dir="dist/release-$version"
+gh release create "$tag" --verify-tag --draft --generate-notes \
+  "$macos_dir"/reborn-cli_"${version}"_macos-{arm64,x64}.tar.gz \
+  "$macos_dir"/reborn-desktop_"${version}"_macos-{arm64,x64}.dmg
+```
+
+Cuando *Build artifacts* termine correctamente, toma el ID de esa ejecución en
+la pestaña Actions. Lanza *Assemble release* (`.github/workflows/release.yml`)
+sobre la misma etiqueta:
+
+```bash
+build_run_id=123456789             # Sustituir por el ID de Build artifacts
+gh workflow run release.yml --ref "$tag" \
+  -f build_run_id="$build_run_id" \
+  -f macos_commit="$macos_commit" \
+  -F macos_checksums=@"$macos_dir/SHA256SUMS-macos.txt" \
+  -f publish=true
+```
+
+Omite `publish=true` para generar `release-bundle` y mantener el borrador.
+Para reintentar el ensamblado o la publicación, reutiliza el ID de compilación
+y las sumas del Mac. Si tienes que corregir los paquetes de macOS, actualiza
+los cuatro archivos del borrador con `gh release upload --clobber` y proporciona las
+sumas nuevas.
 
 Todos los artefactos de la CLI incluyen `reborn web`: compilan `apps/desktop/dist`
 antes de construir los binarios con `--features reborn-cli/web`.
@@ -142,34 +178,31 @@ El job `release-manifest` ejecuta `scripts/assemble-release.py`, que:
    `apps/desktop/src-tauri/tauri.conf.json` y el binario compilado (`reborn --version`)
    coinciden en versión, y en ejecuciones con etiqueta `v*` exige que la etiqueta
    coincida con esa versión.
-2. Exige la presencia de todos los destinos y formatos (sin saltar archivos
-   ausentes), restringe la selección de instaladores al producto `reborn` e
+2. Comprueba las cuatro sumas SHA-256 generadas en el Mac, exige todos los
+   destinos y formatos, restringe la selección de instaladores al producto `reborn` e
    inspecciona los AppImage de Linux con `unsquashfs` (sin ejecutarlos) y los
    `.deb` con `dpkg-deb` para confirmar que contienen `usr/bin/reborn-desktop` y
    `libmediainfo.so.0` (y nunca herramientas auxiliares como `linuxdeploy`).
-3. Ensambla en el artefacto `release-bundle` los 23 archivos de la release: los
-   12 paquetes/instaladores versionados, los 9 binarios/instaladores usados por
-   el auto-updater (Linux x64/ARM64 CLI y AppImage; Windows x64 CLI y NSIS — sin
-   auto-updater de macOS, que se actualiza descargando
-   el DMG), `latest.json` y `SHA256SUMS.txt`.
+3. Ensambla en `release-bundle` los 12 paquetes e instaladores versionados,
+   `latest.json` y `SHA256SUMS.txt`. El manifiesto firma ocho destinos de
+   actualización, incluidos los dos paquetes de la CLI para macOS. El escritorio
+   de macOS se actualiza descargando el DMG.
 
-Una ejecución manual (`workflow_dispatch`) genera y valida el paquete completo
-`release-bundle` con la versión compilada sin publicar nada. Al empujar una
-etiqueta `v*`, el job `publish` crea o actualiza la GitHub Release únicamente si
-todos los jobs previos y las comprobaciones de integridad han pasado.
+Antes de publicar, el workflow confirma que las sumas de los 14 archivos del
+borrador en GitHub coinciden con las del paquete verificado.
+
+Tras publicar la release, la misma ejecución llama a *Docker image* para
+publicar el worker en Docker Hub para amd64 y arm64. Una versión estable
+actualiza las etiquetas `X.Y.Z`, `X.Y` y `latest`. Si falla esa fase,
+reintenta los jobs fallidos de la misma ejecución.
 
 ### Firmas Ed25519 del auto-updater y firma de sistema
 
 - **Ed25519 (`latest.json`)**: el workflow admite los secretos de repositorio
   `REBORN_UPDATE_PUBKEY` (clave pública hex de 32 bytes embebida en compilación)
   y `REBORN_SIGNING_KEY` (clave privada PKCS#8 hex usada sólo en el paso de
-  ensamblado para firmar los 9 objetivos con `reborn update sign`; genera un par
-  con `reborn update keygen`). Si `REBORN_UPDATE_PUBKEY` está definida sin
-  `REBORN_SIGNING_KEY`, el ensamblado falla para evitar publicar un manifiesto
-  sin firma para binarios que la exigirían.
-- **Limitación sin claves configuradas**: mientras no se configuren ambos
-  secretos en GitHub Actions, `latest.json` incluye los hashes SHA-256 sin
-  campo `signature` (el auto-updater sigue verificando HTTPS y SHA-256 en
-  streaming, pero sin firma criptográfica Ed25519). Tampoco hay firma de código
-  del sistema operativo (Apple Developer / Authenticode), por lo que macOS y
-  Windows muestran avisos de editor no verificado.
+  ensamblado para firmar los ocho destinos con `reborn update sign`; genera
+  un par con `reborn update keygen`). El workflow de release requiere la clave
+  privada en GitHub Actions para firmar el manifiesto.
+- **Firma de código**: macOS y Windows muestran avisos de editor no verificado
+  porque los instaladores carecen de firma de sistema (Apple Developer o Authenticode).

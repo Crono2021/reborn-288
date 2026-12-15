@@ -561,10 +561,30 @@ def assemble_release(
     macos_dmg_arm64 = macos_dir / f"reborn-desktop_{version}_macos-arm64.dmg"
     macos_dmg_x64 = macos_dir / f"reborn-desktop_{version}_macos-x64.dmg"
 
+    macos_assets = (macos_cli_arm64, macos_cli_x64, macos_dmg_arm64, macos_dmg_x64)
+    sums_path = macos_dir / "SHA256SUMS-macos.txt"
+    require_non_empty_file(sums_path, "macOS SHA-256 checksums")
+    expected_names = {asset.name for asset in macos_assets}
+    checksums: dict[str, str] = {}
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})[ \t]+[* ]?([^/\\\s]+)", line)
+        if not match:
+            raise ReleaseError(f"invalid macOS checksum line: {line!r}")
+        digest, name = match.groups()
+        if name not in expected_names:
+            raise ReleaseError(f"unexpected macOS checksum path: {name!r}")
+        if name in checksums:
+            raise ReleaseError(f"duplicate macOS checksum entry: {name!r}")
+        checksums[name] = digest.lower()
+    if set(checksums) != expected_names:
+        raise ReleaseError("macOS checksums must contain exactly the four required assets")
+    for asset in macos_assets:
+        require_non_empty_file(asset, f"macOS asset {asset.name}")
+        if sha256_file(asset) != checksums[asset.name]:
+            raise ReleaseError(f"macOS SHA-256 mismatch: {asset.name}")
+
     verify_macos_tarball(macos_cli_arm64)
     verify_macos_tarball(macos_cli_x64)
-    require_non_empty_file(macos_dmg_arm64, "macOS arm64 DMG")
-    require_non_empty_file(macos_dmg_x64, "macOS x64 DMG")
 
     # 4. Validate signing secret configuration before writing release files.
     signing_key = os.environ.get("REBORN_SIGNING_KEY", "").strip()

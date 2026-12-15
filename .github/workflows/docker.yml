@@ -5,9 +5,10 @@
 # emulation is far too slow) and pushes by digest; a final job joins both
 # digests into one multi-arch tag.
 #
-# - Tag pushes (v1.2.3) publish `1.2.3`, `1.2` and `latest`.
-# - Manual runs (workflow_dispatch) build both architectures; they publish
-#   only with `push: true`, and then as `edge` plus `sha-<commit>`.
+# - Assemble release calls this workflow for published tags. A stable tag
+#   (v1.2.3) publishes `1.2.3`, `1.2` and `latest`.
+# - Manual runs build both architectures. With `push: true` they also
+#   publish `edge` and `sha-<commit>`.
 #
 # Repository settings:
 #   vars.DOCKERHUB_NAMESPACE  — Docker Hub user or organisation
@@ -16,14 +17,25 @@
 name: Docker image
 
 on:
+  workflow_call:
+    inputs:
+      push:
+        type: boolean
+        required: true
+      release_only:
+        type: boolean
+        default: false
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       push:
         description: Publish to Docker Hub (edge + sha tags)
         type: boolean
         default: false
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read
@@ -34,7 +46,7 @@ concurrency:
 
 env:
   IMAGE: ${{ vars.DOCKERHUB_NAMESPACE }}/reborn-worker
-  PUSH: ${{ github.event_name == 'push' || inputs.push }}
+  PUSH: ${{ inputs.push }}
 
 jobs:
   build:
@@ -97,12 +109,13 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 7
 
   publish:
     name: Multi-arch manifest
     needs: [build]
-    if: github.event_name == 'push' || inputs.push
+    if: inputs.push
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -124,8 +137,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
-            type=raw,value=edge,enable=${{ github.event_name == 'workflow_dispatch' }}
-            type=sha,prefix=sha-,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=edge,enable=${{ !inputs.release_only }}
+            type=sha,prefix=sha-,enable=${{ !inputs.release_only }}
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         shell: bash

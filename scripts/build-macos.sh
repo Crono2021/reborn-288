@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the macOS release assets (Apple Silicon and Intel cross-compiled),
-# used both locally on a Mac and by .github/workflows/build.yml on macos-latest:
+# for the release workflow, run locally on a Mac:
 #
 #   reborn-cli_<ver>_macos-arm64.tar.gz      reborn-desktop_<ver>_macos-arm64.dmg
 #   reborn-cli_<ver>_macos-x64.tar.gz        reborn-desktop_<ver>_macos-x64.dmg

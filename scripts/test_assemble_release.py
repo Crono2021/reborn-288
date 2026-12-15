@@ -230,6 +230,17 @@ class AssembleReleaseTests(unittest.TestCase):
             p = self.artifacts / dmg
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"koly-dmg-payload")
+        macos_dir = self.artifacts / "macos-release"
+        names = [
+            f"reborn-cli_{v}_macos-arm64.tar.gz",
+            f"reborn-cli_{v}_macos-x64.tar.gz",
+            f"reborn-desktop_{v}_macos-arm64.dmg",
+            f"reborn-desktop_{v}_macos-x64.dmg",
+        ]
+        (macos_dir / "SHA256SUMS-macos.txt").write_text(
+            "".join(f"{AR.sha256_file(macos_dir / name)}  {name}\n" for name in names),
+            encoding="utf-8",
+        )
 
     def _run_assemble_with_fake_cli(
         self,
@@ -519,8 +530,34 @@ class AssembleReleaseTests(unittest.TestCase):
             self.artifacts / "macos-release/reborn-cli_0.1.16_macos-arm64.tar.gz",
             extra_entries={"._reborn": b"appledouble"},
         )
+        sums = self.artifacts / "macos-release/SHA256SUMS-macos.txt"
+        lines = sums.read_text(encoding="utf-8").splitlines()
+        asset = self.artifacts / "macos-release/reborn-cli_0.1.16_macos-arm64.tar.gz"
+        lines[0] = f"{AR.sha256_file(asset)}  {asset.name}"
+        sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
         with self.assertRaisesRegex(AR.ReleaseError, "AppleDouble"):
             self._run_assemble_with_fake_cli()
+
+    def test_macos_checksum_mismatch_fails(self) -> None:
+        asset = self.artifacts / "macos-release/reborn-desktop_0.1.16_macos-arm64.dmg"
+        asset.write_bytes(b"changed")
+        with self.assertRaisesRegex(AR.ReleaseError, "SHA-256 mismatch"):
+            self._run_assemble_with_fake_cli()
+
+    def test_macos_checksum_manifest_must_be_complete_and_well_formed(self) -> None:
+        sums = self.artifacts / "macos-release/SHA256SUMS-macos.txt"
+        valid = sums.read_text(encoding="utf-8")
+        first = valid.splitlines(keepends=True)[0]
+        for problem, malformed in (
+            ("missing files", first),
+            ("invalid format", "not-a-checksum\n"),
+            ("duplicate entry", valid + first),
+            ("unexpected path", valid.replace("reborn-cli_", "../reborn-cli_", 1)),
+        ):
+            with self.subTest(problem=problem):
+                sums.write_text(malformed, encoding="utf-8")
+                with self.assertRaises(AR.ReleaseError):
+                    self._run_assemble_with_fake_cli()
 
     def test_real_cli_helper_subprocess_version_and_sign(self) -> None:
         helper = self.root / "fake-reborn"

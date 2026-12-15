@@ -1,0 +1,156 @@
+name: Assemble release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Build artifacts run for this tag
+        type: string
+        required: true
+      macos_commit:
+        description: Git commit checked out when building the macOS packages
+        type: string
+        required: true
+      macos_checksums:
+        description: Contents of SHA256SUMS-macos.txt generated on the Mac
+        type: string
+        required: true
+      publish:
+        description: Publish the verified release and worker image
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  # GitHub requires write access to discover draft releases.
+  contents: write
+
+jobs:
+  release-manifest:
+    name: Verify and sign release bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Confirm both builds use this tag's commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          MACOS_COMMIT: ${{ inputs.macos_commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/tags/v* || ! "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Select a release tag and enter a numeric Build artifacts run ID."
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          if [[ "$MACOS_COMMIT" != "$commit" ]]; then
+            echo "::error::The local macOS build must use the commit of $GITHUB_REF_NAME."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg commit "$commit" --arg tag "$GITHUB_REF_NAME" '
+              .path == ".github/workflows/build.yml" and .head_repository.full_name == $repo
+              and .head_sha == $commit and .head_branch == $tag and .conclusion == "success"
+              and (.event == "push" or .event == "workflow_dispatch")
+            ' >/dev/null || {
+              echo "::error::The selected run must be a successful Build artifacts run for $GITHUB_REF_NAME in this repository."
+              exit 1
+            }
+      - name: Download Linux and Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id }}
+          path: artifacts
+      - name: Download local macOS packages from the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_CHECKSUMS: ${{ inputs.macos_checksums }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" != true ]]; then
+            echo "::error::Create a draft for $GITHUB_REF_NAME and upload the four macOS packages."
+            exit 1
+          fi
+          version=${GITHUB_REF_NAME#v}
+          gh release download "$GITHUB_REF_NAME" --dir artifacts/macos-release \
+            --pattern "reborn-cli_${version}_macos-arm64.tar.gz" \
+            --pattern "reborn-cli_${version}_macos-x64.tar.gz" \
+            --pattern "reborn-desktop_${version}_macos-arm64.dmg" \
+            --pattern "reborn-desktop_${version}_macos-x64.dmg"
+          printf '%s' "$MACOS_CHECKSUMS" > artifacts/macos-release/SHA256SUMS-macos.txt
+      - name: Install SquashFS inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools
+      - name: Assemble release assets, latest.json, and SHA256SUMS.txt
+        shell: bash
+        env:
+          REBORN_SIGNING_KEY: ${{ secrets.REBORN_SIGNING_KEY }}
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          : "${REBORN_SIGNING_KEY:?Set the REBORN_SIGNING_KEY repository secret}"
+          python3 scripts/assemble-release.py assemble \
+            --artifacts-dir artifacts \
+            --output-dir release \
+            --github-repo "$GITHUB_REPOSITORY" \
+            --github-ref "$GITHUB_REF" \
+            --github-ref-name "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release/
+          if-no-files-found: error
+      - name: Publish the verified draft
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The release tag moved during assembly."
+            exit 1
+          fi
+          draft_id=$(gh release view "$GITHUB_REF_NAME" --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId')
+          if [[ -z "$draft_id" ]]; then
+            echo "::error::Expected a draft release for $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+          # Keep the verified macOS uploads in place so failed uploads can be retried.
+          files=()
+          for file in release/*; do
+            [[ "${file##*/}" == *_macos-* ]] || files+=("$file")
+          done
+          gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
+          (cd release && LC_ALL=C sha256sum -- *) | LC_ALL=C sort > expected-assets
+          gh api "repos/$GITHUB_REPOSITORY/releases/$draft_id/assets" --paginate \
+            --jq '.[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' |
+            LC_ALL=C sort > uploaded-assets
+          diff -u expected-assets uploaded-assets
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  publish-worker-image:
+    name: Publish worker image to Docker Hub
+    needs: release-manifest
+    if: inputs.publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker.yml
+    with:
+      push: true
+      release_only: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

@@ -12,6 +12,15 @@
   `rust-toolchain.toml`.
 - **Nunca**: credenciales reales, publicaciones reales en Usenet, despliegues,
   pushes o releases sin autorización expresa del usuario.
+- **Releases de Reborn**: compila en el Mac del usuario los paquetes de macOS
+  para Apple Silicon e Intel con `scripts/build-macos.sh`, desde un checkout
+  limpio del commit que se va a etiquetar y con la clave pública de actualización
+  `REBORN_UPDATE_PUBKEY`. Encarga a GitHub Actions las compilaciones de Linux
+  y Windows, en paralelo con la local. Incorpora al ensamblado los cuatro
+  paquetes de macOS y sus sumas SHA-256. GitHub Actions hace la verificación
+  del conjunto y la firma final del manifiesto con `REBORN_SIGNING_KEY`,
+  que se queda en GitHub. Sigue el flujo de borrador y ensamblado descrito en
+  `docs/deployment.md`.
 - **Secretos**: tipo `reborn_core::Secret`; redacta texto libre con `reborn_core::redact`.
 - **Red**: URLs de terceros siempre con `reborn_providers::net_guard` (SSRF).
 - **Pruebas**: mocks de `crates/testkit`; prueba de memoria con
