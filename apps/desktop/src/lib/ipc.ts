@@ -354,12 +354,16 @@ export interface FileMove {
   from_name: string;
   to_name: string;
 }
-/** Where a «Subir» item is streamed from (absent = files on this computer). */
-export type RemoteOrigin = "alldebrid" | "nzb";
+/** Where a «Subir» item is streamed from (absent = files on this computer;
+ * `disk` = read from inside archives on this computer). */
+export type RemoteOrigin = "alldebrid" | "nzb" | "disk";
+/** A file read from inside a `.rar` set (`rar`) or joined from `.001`… pieces (`split`). */
+export type ArchiveKind = "rar" | "split";
 export interface RenameItem {
   id: number;
   kind: MediaKind;
   origin?: RemoteOrigin;
+  archive?: ArchiveKind;
   folder: string;
   original: string;
   proposed: string | null;
@@ -469,10 +473,14 @@ export interface LocalUpload {
   /** Streamed from an AllDebrid link or an NZB; `null` = local files. */
   origin?: RemoteOrigin | null;
 }
-/** Items added from a link or NZB, and archives (.rar, .001…) left out. */
+/** Items added from a link, NZB or archives; archives left out (compressed,
+ * incomplete, unreadable) and encrypted ones whose password is missing or wrong. */
 export interface RemoteAddReport {
   added: number;
   archives: number;
+  locked?: number;
+  /** Files left out because they are not video (a disc image…): names. */
+  skipped?: string[];
   state: RenamerState;
 }
 export const uploads = {
@@ -485,9 +493,11 @@ export const uploads = {
   fresh: (id: string) => call<string>("up_fresh", { id }),
   nzb: (id: string) => call<string | null>("up_nzb", { id }),
   /** Adds the videos of an AllDebrid link (streamed, never downloaded to disk). */
-  addLink: (link: string, mode: ScanMode) => call<RemoteAddReport>("up_add_link", { link, mode }),
+  addLink: (link: string, mode: ScanMode, password?: string) => call<RemoteAddReport>("up_add_link", { link, mode, password: password ?? null }),
   /** Adds the videos of NZB files (downloaded from Usenet while uploading). */
   addNzb: (paths: string[], mode: ScanMode) => call<RemoteAddReport>("up_add_nzb", { paths, mode }),
+  /** Adds the videos inside archives (.rar sets, .001 splits) under files or folders, read without extracting. */
+  addArchives: (paths: string[], mode: ScanMode, password?: string) => call<RemoteAddReport>("up_add_archives", { paths, mode, password: password ?? null }),
 };
 
 /**

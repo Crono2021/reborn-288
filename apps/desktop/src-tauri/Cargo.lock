@@ -3420,6 +3420,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-rar"
+version = "0.1.22"
+dependencies = [
+ "aes",
+ "async-trait",
+ "bytes",
+ "crc32fast",
+ "futures",
+ "hmac",
+ "reborn-providers",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "reborn-testkit"
 version = "0.1.22"
 dependencies = [
@@ -3510,6 +3525,7 @@ dependencies = [
  "reborn-protocol",
  "reborn-provider-alldebrid",
  "reborn-providers",
+ "reborn-rar",
  "reborn-transfer",
  "reborn-updater",
  "reborn-yenc",

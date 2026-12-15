@@ -829,7 +829,7 @@ async fn remote_link_files_are_streamed_with_normalized_names() {
     ])));
     let link = format!("magnet:?xt=urn:btih:{hash}");
 
-    let listing = e.ctx.list_remote_link(&link).await.unwrap();
+    let listing = e.ctx.list_remote_link(&link, None).await.unwrap();
     assert_eq!(listing.archives, 1);
     let names: Vec<&str> = listing.files.iter().map(|f| f.file.name.as_str()).collect();
     assert_eq!(names, ["Movie.2020.1080p.mkv", "Movie.2020.es.srt"]);
@@ -968,4 +968,239 @@ async fn nzb_contents_are_uploaded_again() {
     // a changed NZB is not the job that was queued
     std::fs::write(&nzb_path, format!("{}\n", r.nzb_xml)).unwrap();
     assert_eq!(job.job_id().unwrap_err().to_string(), "nzb_changed");
+}
+
+/// An NZB of an encrypted RAR 5 set (headers too, like the posts with a
+/// password in the NZB): its video is listed with its real name, read from
+/// the volumes and re-uploaded as one file.
+#[tokio::test]
+async fn encrypted_rar_volumes_in_an_nzb_are_uploaded_as_one_file() {
+    use reborn_rar::writer::{Entry, rar5};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+    let e = env(Default::default()).await;
+    let video = synthetic::bytes(11, 0, 200_003);
+    let subs = b"1\n00:00:01,000 --> 00:00:02,000\nHola\n".to_vec();
+    let volumes = rar5(
+        &[
+            Entry {
+                name: "Tierra S02/Tierra.S02E01.mkv",
+                data: &video,
+            },
+            Entry {
+                name: "Tierra S02/Tierra.S02E01.es.srt",
+                data: &subs,
+            },
+        ],
+        70_000,
+        Some("pjdo-test"),
+        4,
+    );
+    assert!(volumes.len() >= 3);
+    // post each volume, then build the NZB a poster would share: volume
+    // names in the subjects and the password in the head
+    let src = tempfile::tempdir().unwrap();
+    let mut nzb = reborn_nzb::Nzb {
+        meta: vec![("password".into(), "pjdo-test".into())],
+        files: Vec::new(),
+    };
+    for (i, v) in volumes.iter().enumerate() {
+        let path = src.path().join(format!("v{i}"));
+        std::fs::write(&path, v).unwrap();
+        let job = LocalJob {
+            title: format!("v{i}"),
+            files: vec![LocalFile {
+                path,
+                name: format!("v{i}.bin"),
+                folder: vec![],
+                remote: None,
+            }],
+            account: None,
+            metadata: None,
+            fresh: None,
+            remote: None,
+        };
+        let r = e
+            .ctx
+            .run_local(&job, &TransferControl::new(), None, 3)
+            .await
+            .unwrap();
+        let posted = reborn_nzb::Nzb::parse(r.nzb_xml.as_bytes()).unwrap();
+        let mut file = posted
+            .files
+            .into_iter()
+            .find(|f| !reborn_nzb::published_file_name(&f.subject).ends_with(".par2"))
+            .unwrap();
+        file.subject = format!(
+            "[{}/{}] - \"Pxz57.part{}.rar\" yEnc (1/{}) {}",
+            i + 1,
+            volumes.len(),
+            i + 1,
+            file.segments.len(),
+            v.len()
+        );
+        nzb.files.push(file);
+    }
+    let nzb_path = src.path().join("Tierra.nzb");
+    std::fs::write(&nzb_path, nzb.to_xml().unwrap()).unwrap();
+
+    let listing = e.ctx.list_remote_nzb(&nzb_path).await.unwrap();
+    assert_eq!((listing.archives, listing.locked), (0, 0));
+    let names: Vec<&str> = listing.files.iter().map(|f| f.file.name.as_str()).collect();
+    assert_eq!(names, ["Tierra.S02E01.mkv", "Tierra.S02E01.es.srt"]);
+    let mkv = &listing.files[0].file;
+    assert_eq!(mkv.size, video.len() as u64);
+    assert_eq!(mkv.path, ["Tierra S02"]);
+    assert_eq!(mkv.archive.as_ref().unwrap().volumes.len(), volumes.len());
+
+    let job = LocalJob {
+        title: "Tierra".into(),
+        files: listing
+            .files
+            .iter()
+            .map(|f| LocalFile {
+                path: Default::default(),
+                name: f.file.name.clone(),
+                folder: vec![],
+                remote: Some(f.file.clone()),
+            })
+            .collect(),
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin.clone()),
+    };
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.files[0].sha256, synthetic::sha256_hex(11, 200_003));
+    assert_eq!(manifest.files[1].size, subs.len() as u64);
+
+    // without the password in the NZB the set is only counted as locked
+    let mut plain = nzb.clone();
+    plain.meta.clear();
+    std::fs::write(&nzb_path, plain.to_xml().unwrap()).unwrap();
+    let listing = e.ctx.list_remote_nzb(&nzb_path).await.unwrap();
+    assert_eq!((listing.files.len(), listing.locked), (0, 1));
+}
+
+/// Archives on this computer: RAR 4 volumes and a plain `.001` split are
+/// listed from their folder and uploaded as single files.
+#[tokio::test]
+async fn archives_on_disk_are_uploaded_as_single_files() {
+    use reborn_rar::writer::{Entry, rar4};
+    use reborn_worker::local_remote::{ArchiveKind, RemoteOrigin};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+    let e = env(Default::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let movie = synthetic::bytes(12, 0, 90_000);
+    let disc = vec![0u8; 4_000];
+    for (i, v) in rar4(
+        &[
+            Entry {
+                name: "Old.Movie.1999.avi",
+                data: &movie,
+            },
+            // not playable: left out and named in the listing
+            Entry {
+                name: "Old.Movie.1999.iso",
+                data: &disc,
+            },
+            // the usual extras are left out without a word
+            Entry {
+                name: "Old.Movie.1999.nfo",
+                data: b"release notes",
+            },
+        ],
+        40_000,
+    )
+    .iter()
+    .enumerate()
+    {
+        let name = if i == 0 {
+            "old.rar".to_string()
+        } else {
+            format!("old.r{:02}", i - 1)
+        };
+        std::fs::write(dir.path().join(name), v).unwrap();
+    }
+    let show = synthetic::bytes(13, 0, 50_000);
+    let split = dir.path().join("Split");
+    std::fs::create_dir(&split).unwrap();
+    for (i, c) in show.chunks(20_000).enumerate() {
+        std::fs::write(split.join(format!("Show.S01E01.mkv.{:03}", i + 1)), c).unwrap();
+    }
+    std::fs::write(dir.path().join("notes.7z"), b"7z").unwrap();
+
+    let listings = e
+        .ctx
+        .list_disk_archives(&[dir.path().to_path_buf()], None)
+        .await
+        .unwrap();
+    assert_eq!(listings.len(), 1);
+    let listing = &listings[0];
+    assert_eq!(
+        listing.origin,
+        RemoteOrigin::Disk {
+            root: dir.path().to_path_buf()
+        }
+    );
+    assert_eq!(listing.archives, 1, "the .7z");
+    assert_eq!(listing.skipped, ["Old.Movie.1999.iso"]);
+    let mut files: Vec<_> = listing.files.iter().map(|f| f.file.clone()).collect();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(files[0].name, "Old.Movie.1999.avi");
+    assert_eq!(files[0].archive_kind(), Some(ArchiveKind::Rar));
+    assert_eq!(files[1].name, "Show.S01E01.mkv");
+    assert_eq!(files[1].archive_kind(), Some(ArchiveKind::Split));
+    assert_eq!(files[1].path, ["Split"]);
+
+    for (f, seed, size) in [(&files[0], 12, 90_000u64), (&files[1], 13, 50_000)] {
+        let job = LocalJob {
+            title: f.name.clone(),
+            files: vec![LocalFile {
+                path: Default::default(),
+                name: f.name.clone(),
+                folder: vec![],
+                remote: Some(f.clone()),
+            }],
+            account: None,
+            metadata: None,
+            fresh: None,
+            remote: Some(listing.origin.clone()),
+        };
+        let done = e
+            .ctx
+            .run_local(&job, &TransferControl::new(), None, 3)
+            .await
+            .unwrap();
+        let manifest: reborn_transfer::naming::Manifest =
+            serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.files[0].sha256, synthetic::sha256_hex(seed, size));
+    }
+
+    // a volume that changed size is no longer the job that was listed
+    std::fs::write(split.join("Show.S01E01.mkv.002"), b"short").unwrap();
+    let job = LocalJob {
+        title: "x".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: "x.mkv".into(),
+            folder: vec![],
+            remote: Some(files[1].clone()),
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin.clone()),
+    };
+    let err = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "remote_file_missing");
 }

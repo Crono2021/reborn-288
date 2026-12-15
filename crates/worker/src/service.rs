@@ -196,10 +196,22 @@ impl LocalService {
     }
 
     /// Videos and subtitles of an AllDebrid link for «Subir» (headers read
-    /// in streaming; nothing is downloaded to disk).
-    pub async fn list_remote_link(&self, link: &str) -> Res<RemoteListing> {
+    /// in streaming; nothing is downloaded to disk). `password` opens its
+    /// encrypted archives.
+    pub async fn list_remote_link(&self, link: &str, password: Option<&str>) -> Res<RemoteListing> {
         let ctx = self.ctx.read().await.clone();
-        ctx.list_remote_link(link).await.map_err(err)
+        ctx.list_remote_link(link, password).await.map_err(err)
+    }
+
+    /// Videos and subtitles inside the archives (`.rar` sets, `.001`
+    /// splits) under files or folders of this computer, for «Subir».
+    pub async fn list_disk_archives(
+        &self,
+        paths: &[std::path::PathBuf],
+        password: Option<&str>,
+    ) -> Res<Vec<RemoteListing>> {
+        let ctx = self.ctx.read().await.clone();
+        ctx.list_disk_archives(paths, password).await.map_err(err)
     }
 
     /// Videos and subtitles of an NZB file on this computer for «Subir».

@@ -4,6 +4,7 @@ resolver = "3"
 exclude = ["apps/desktop/src-tauri"]
 members = [
     "crates/core",
+    "crates/rar",
     "crates/media",
     "crates/obfuscate",
     "crates/par2",
@@ -33,6 +34,7 @@ reborn-media = { path = "crates/media" }
 reborn-obfuscate = { path = "crates/obfuscate" }
 reborn-par2 = { path = "crates/par2" }
 reborn-yenc = { path = "crates/yenc" }
+reborn-rar = { path = "crates/rar" }
 reborn-nzb = { path = "crates/nzb" }
 reborn-nntp = { path = "crates/nntp" }
 reborn-providers = { path = "crates/providers" }

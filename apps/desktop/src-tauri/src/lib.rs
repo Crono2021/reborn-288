@@ -264,6 +264,7 @@ pub fn run() {
             upload::up_fresh,
             upload::up_add_link,
             upload::up_add_nzb,
+            upload::up_add_archives,
             upload::up_nzb
         ])
         .run(tauri::generate_context!())

@@ -68,24 +68,61 @@ pub fn job_of(plan: UploadPlan, account: Option<String>) -> LocalJob {
 pub struct AddReport {
     /// Items added to the list.
     added: usize,
-    /// Compressed or split archives left out (`.rar`, `.001`…).
+    /// Archives left out: compressed, incomplete or unreadable.
     archives: usize,
+    /// Encrypted archives left out: password missing or wrong.
+    locked: usize,
+    /// Files left out because they are not video (a disc image…): names.
+    skipped: Vec<String>,
     state: Snapshot,
+}
+
+#[derive(Default)]
+struct Added {
+    added: usize,
+    archives: usize,
+    locked: usize,
+    skipped: Vec<String>,
+}
+
+impl Added {
+    async fn report(self, st: &RenamerState) -> Res<AddReport> {
+        Ok(AddReport {
+            added: self.added,
+            archives: self.archives,
+            locked: self.locked,
+            skipped: self.skipped,
+            state: st.snapshot_of(SCOPE).await?,
+        })
+    }
 }
 
 async fn add_listing(
     st: &RenamerState,
     listing: RemoteListing,
     mode: ScanMode,
-) -> Res<(usize, usize)> {
+    into: &mut Added,
+) -> Res<()> {
     let session = Arc::clone(st.session(SCOPE)?);
-    let archives = listing.archives;
-    let added = tauri::async_runtime::spawn_blocking(move || {
+    into.archives += listing.archives;
+    into.locked += listing.locked;
+    for name in &listing.skipped {
+        if into.skipped.len() < reborn_worker::local_remote::MAX_SKIPPED_NAMES
+            && !into.skipped.contains(name)
+        {
+            into.skipped.push(name.clone());
+        }
+    }
+    into.added += tauri::async_runtime::spawn_blocking(move || {
         session.blocking_lock().add_remote(&listing, mode)
     })
     .await
     .map_err(|e| e.to_string())?;
-    Ok((added, archives))
+    Ok(())
+}
+
+fn password_of(password: Option<String>) -> Option<String> {
+    password.filter(|p| !p.is_empty())
 }
 
 /// Adds the videos of an AllDebrid link to the «Subir» list (their headers
@@ -96,14 +133,15 @@ pub async fn up_add_link(
     st: State<'_, RenamerState>,
     link: String,
     mode: ScanMode,
+    password: Option<String>,
 ) -> Res<AddReport> {
-    let listing = app.list_remote_link(link.trim()).await?;
-    let (added, archives) = add_listing(&st, listing, mode).await?;
-    Ok(AddReport {
-        added,
-        archives,
-        state: st.snapshot_of(SCOPE).await?,
-    })
+    let password = password_of(password);
+    let listing = app
+        .list_remote_link(link.trim(), password.as_deref())
+        .await?;
+    let mut added = Added::default();
+    add_listing(&st, listing, mode, &mut added).await?;
+    added.report(&st).await
 }
 
 /// Adds the videos of NZB files on this computer to the «Subir» list; they
@@ -115,23 +153,39 @@ pub async fn up_add_nzb(
     paths: Vec<String>,
     mode: ScanMode,
 ) -> Res<AddReport> {
-    let mut added = 0;
-    let mut archives = 0;
+    let mut added = Added::default();
     for p in paths {
         let path = PathBuf::from(&p);
         if !path.is_absolute() {
             return Err("invalid_path".into());
         }
         let listing = app.list_remote_nzb(&path).await?;
-        let (a, r) = add_listing(&st, listing, mode).await?;
-        added += a;
-        archives += r;
+        add_listing(&st, listing, mode, &mut added).await?;
     }
-    Ok(AddReport {
-        added,
-        archives,
-        state: st.snapshot_of(SCOPE).await?,
-    })
+    added.report(&st).await
+}
+
+/// Adds the videos inside the archives (`.rar` volume sets, `.001` splits)
+/// under files or folders of this computer to the «Subir» list. They are
+/// read from the volumes while uploading: nothing is extracted to disk.
+#[tauri::command]
+pub async fn up_add_archives(
+    app: State<'_, Arc<LocalService>>,
+    st: State<'_, RenamerState>,
+    paths: Vec<String>,
+    mode: ScanMode,
+    password: Option<String>,
+) -> Res<AddReport> {
+    let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    if paths.iter().any(|p| !p.is_absolute()) {
+        return Err("invalid_path".into());
+    }
+    let password = password_of(password);
+    let mut added = Added::default();
+    for listing in app.list_disk_archives(&paths, password.as_deref()).await? {
+        add_listing(&st, listing, mode, &mut added).await?;
+    }
+    added.report(&st).await
 }
 
 /// Queues the upload of the ready items `ids` of the «Subir» list.

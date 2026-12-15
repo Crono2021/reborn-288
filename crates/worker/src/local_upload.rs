@@ -161,6 +161,12 @@ impl LocalJob {
                 parts.push(r.name.clone());
                 parts.push(r.source_file_id.clone().unwrap_or_default());
                 parts.push(c.size.to_string());
+                if let Some(archive) = &r.archive {
+                    parts.push(format!("archive:{}", archive.member));
+                    for v in &archive.volumes {
+                        parts.push(format!("volume:{}:{}:{}", v.index, v.name, v.size));
+                    }
+                }
                 continue;
             }
             parts.push(f.path.to_string_lossy().into_owned());
@@ -1237,6 +1243,7 @@ mod tests {
                 path: vec![],
                 size,
                 source_file_id: None,
+                archive: None,
             }),
         };
         let job = LocalJob {

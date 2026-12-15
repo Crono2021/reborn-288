@@ -162,10 +162,13 @@ pub enum Status {
 pub struct ItemView {
     pub id: u32,
     pub kind: MediaKind,
-    /// `alldebrid` or `nzb` for files streamed from a remote origin
-    /// («Subir»); `None` for files on this computer.
+    /// `alldebrid`, `nzb` or `disk` (archives on this computer) for files
+    /// of a remote origin («Subir»); `None` for plain files on this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// `rar` or `split` for a file read from inside an archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
     pub folder: String,
     pub original: String,
     pub proposed: Option<String>,
@@ -1418,6 +1421,14 @@ impl Session {
             id: it.id,
             kind: it.kind,
             origin: self.remote.get(first).map(|r| r.origin.kind().to_string()),
+            archive: self
+                .remote
+                .get(first)
+                .and_then(|r| r.file.archive_kind())
+                .map(|k| match k {
+                    reborn_worker::local_remote::ArchiveKind::Rar => "rar".to_string(),
+                    reborn_worker::local_remote::ArchiveKind::Split => "split".to_string(),
+                }),
             folder: first.parent().map(|p| self.shown(p)).unwrap_or_default(),
             original: name_of(first),
             proposed,
@@ -2169,6 +2180,7 @@ mod tests {
             path: path.iter().map(|s| s.to_string()).collect(),
             size,
             source_file_id: Some(format!("id{index}")),
+            archive: None,
         };
         let origin = RemoteOrigin::AllDebrid {
             link: "magnet:?xt=urn:btih:abababababababababababababababababababab".into(),
@@ -2206,6 +2218,8 @@ mod tests {
                     }),
                 },
             ],
+            locked: 0,
+            skipped: Vec::new(),
             archives: 2,
         };
         let mut s = Session::for_upload();

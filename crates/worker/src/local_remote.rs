@@ -1,4 +1,9 @@
-//! Remote origins of the «Subir» tab: an AllDebrid link or an NZB file.
+//! Remote origins of the «Subir» tab: an AllDebrid link, an NZB file, or
+//! archives on this computer.
+//!
+//! Volume sets (`.part01.rar`…, `.r00`…, `.001`…) are opened with
+//! `reborn-rar`: each stored member (encrypted or not) becomes one more file
+//! of the listing, read from its volumes on the fly.
 //!
 //! Their files are listed (container headers read in streaming, bounded
 //! RAM, never written to disk) so the renamer can identify them, and later
@@ -7,13 +12,15 @@
 
 use crate::nzb_source::{NzbByteSource, NzbFetch};
 use crate::runner::{WorkerContext, WorkerError};
-use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt, stream};
 use reborn_media::MediaProbeInfo;
 use reborn_media::probe::{self, StreamProbe};
 use reborn_nntp::NntpConfig;
 use reborn_nzb::Nzb;
 use reborn_provider_alldebrid::AllDebridProvider;
-use reborn_providers::{ByteSource, ResolvedLink, SourceError, SourceProvider};
+use reborn_providers::{ByteSource, LocalFileSource, ResolvedLink, SourceError, SourceProvider};
+use reborn_rar::{Archive, RarError, SetKind, Volume};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::io::{Read, Seek, SeekFrom};
@@ -23,6 +30,8 @@ use std::time::Duration;
 
 /// Bytes read from the start of a video to find its container headers.
 const MAX_PROBE_BYTES: u64 = 16 * 1024 * 1024;
+/// First range read for the container headers; later ones grow 4×.
+const FIRST_PROBE_WINDOW: u64 = 1024 * 1024;
 /// Start of an MP4 kept to read it with the end of the file (`moov` last).
 const MP4_HEAD_BYTES: usize = 1024 * 1024;
 /// End of an MP4 read when its `moov` box is not at the start.
@@ -33,6 +42,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_FILES: usize = 1000;
 /// Retries for listing (AllDebrid answers, Usenet articles).
 const LIST_ATTEMPTS: u32 = 3;
+/// Volumes of a set opened at once (one article or request each).
+const VOLUME_OPENS: usize = 8;
+/// Most volumes opened at once, whatever the account allows.
+const MAX_VOLUME_OPENS: usize = 32;
+/// Members of a set whose container headers are read at once.
+const MEMBER_PROBES: usize = 4;
+/// Files looked at under a folder for archives on this computer.
+const MAX_DISK_FILES: usize = 5000;
 
 /// Where the files of a remote «Subir» upload come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +60,9 @@ pub enum RemoteOrigin {
     /// An NZB file on this computer, downloaded from the Usenet download
     /// account. `sha256` pins its content: a changed NZB is another job.
     Nzb { path: PathBuf, sha256: String },
+    /// Archives (volume sets) under a folder of this computer. Their files
+    /// are referenced by folders and name relative to `root`.
+    Disk { root: PathBuf },
 }
 
 impl RemoteOrigin {
@@ -55,6 +75,7 @@ impl RemoteOrigin {
                     .unwrap_or_else(|| link.trim().into())
             ),
             Self::Nzb { sha256, .. } => format!("nzb:{sha256}"),
+            Self::Disk { root } => format!("disk:{}", root.display()),
         }
     }
 
@@ -63,6 +84,7 @@ impl RemoteOrigin {
         match self {
             Self::AllDebrid { .. } => "alldebrid",
             Self::Nzb { .. } => "nzb",
+            Self::Disk { .. } => "disk",
         }
     }
 
@@ -84,6 +106,43 @@ pub struct RemoteFileRef {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file_id: Option<String>,
+    /// Set for a file inside an archive: then `index`, `name`, `path` and
+    /// `size` describe the file inside, and the archive says where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<Box<ArchiveRef>>,
+}
+
+/// Kind of a set of volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveKind {
+    Rar,
+    Split,
+}
+
+impl From<ArchiveKind> for SetKind {
+    fn from(k: ArchiveKind) -> Self {
+        match k {
+            ArchiveKind::Rar => SetKind::Rar,
+            ArchiveKind::Split => SetKind::Split,
+        }
+    }
+}
+
+/// Where a file inside an archive is: the volumes of its set, in order, and
+/// its path inside (`/`-separated; for a plain split, the joined name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveRef {
+    pub kind: ArchiveKind,
+    pub volumes: Vec<RemoteFileRef>,
+    pub member: String,
+}
+
+impl RemoteFileRef {
+    /// `rar` or `split` for a file inside an archive.
+    pub fn archive_kind(&self) -> Option<ArchiveKind> {
+        self.archive.as_ref().map(|a| a.kind)
+    }
 }
 
 /// A listed file with what could be read of it.
@@ -105,9 +164,28 @@ pub struct RemoteListing {
     pub origin: RemoteOrigin,
     /// Videos and subtitles.
     pub files: Vec<RemoteListedFile>,
-    /// Compressed or split archives (`.rar`, `.001`, `.7z`…) left out:
-    /// they cannot be uploaded as a single video yet.
+    /// Archives left out: compressed, incomplete or of a kind that cannot
+    /// be read (`.7z`, `.zip`…).
     pub archives: usize,
+    /// Encrypted archives left out because the password is missing or wrong.
+    #[serde(default)]
+    pub locked: usize,
+    /// Files left out because they are not playable video nor subtitles
+    /// (a disc image `.iso`, an unknown kind…): their names, at most
+    /// [`MAX_SKIPPED_NAMES`]. Never lists the usual extras (`.nfo`, `.par2`…).
+    #[serde(default)]
+    pub skipped: Vec<String>,
+}
+
+/// Names kept in [`RemoteListing::skipped`].
+pub const MAX_SKIPPED_NAMES: usize = 10;
+
+impl RemoteListing {
+    fn skip(&mut self, name: &str) {
+        if self.skipped.len() < MAX_SKIPPED_NAMES && !self.skipped.iter().any(|n| n == name) {
+            self.skipped.push(name.to_string());
+        }
+    }
 }
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -205,12 +283,20 @@ async fn probe_inner(
     let cap = size.min(MAX_PROBE_BYTES);
     let mut head: Vec<u8> = Vec::new();
     let mut read = 0u64;
-    if let Ok(opened) = source.open_range(0, cap).await
-        && opened.start_offset == 0
-    {
+    // Growing windows: a range is often fetched whole (every NZB article
+    // in it), and the headers usually fit in the first one.
+    let mut window = FIRST_PROBE_WINDOW;
+    while read < cap && !probe.is_done() {
+        let end = (read + window).min(cap);
+        let Ok(opened) = source.open_range(read, end).await else {
+            break;
+        };
+        if opened.start_offset != read {
+            break;
+        }
         let mut stream = opened.stream;
         while let Some(Ok(chunk)) = stream.next().await {
-            let take = (cap - read).min(chunk.len() as u64) as usize;
+            let take = (end - read).min(chunk.len() as u64) as usize;
             let chunk = &chunk[..take];
             if head.len() < MP4_HEAD_BYTES {
                 let room = MP4_HEAD_BYTES - head.len();
@@ -218,10 +304,15 @@ async fn probe_inner(
             }
             probe.push(chunk);
             read += take as u64;
-            if probe.is_done() || read >= cap {
+            if probe.is_done() || read >= end {
                 break;
             }
         }
+        if read < end {
+            // done, or the stream ended early: nothing more to read
+            break;
+        }
+        window = (window * 4).min(MAX_PROBE_BYTES);
     }
     let sniffed = probe::sniff_video_ext_bytes(&head[..head.len().min(64)]).map(str::to_string);
     let done = probe.is_done();
@@ -302,26 +393,27 @@ impl Seek for Sparse {
 }
 
 /// Sources of a remote job's files, opened right before transferring.
-pub(crate) enum RemoteSources {
-    /// AllDebrid: `map[i]` is the resolved file of job file `i`; download
-    /// links are unlocked again on every open (they expire).
-    AllDebrid {
-        provider: AllDebridProvider,
-        resolved: ResolvedLink,
-        map: Vec<usize>,
-    },
-    Nzb(Vec<Arc<dyn ByteSource>>),
+pub(crate) struct RemoteSources {
+    /// AllDebrid: download links are unlocked again on every open (they
+    /// expire).
+    alldebrid: Option<(AllDebridProvider, ResolvedLink)>,
+    files: Vec<Slot>,
+}
+
+enum Slot {
+    Ready(Arc<dyn ByteSource>),
+    /// A file of the resolved link.
+    AllDebrid(usize),
 }
 
 impl RemoteSources {
     pub(crate) async fn open(&self, i: usize) -> Result<Arc<dyn ByteSource>, SourceError> {
-        match self {
-            Self::AllDebrid {
-                provider,
-                resolved,
-                map,
-            } => Ok(Arc::from(provider.open_file(resolved, map[i]).await?)),
-            Self::Nzb(sources) => Ok(Arc::clone(&sources[i])),
+        match (&self.files[i], &self.alldebrid) {
+            (Slot::Ready(s), _) => Ok(Arc::clone(s)),
+            (Slot::AllDebrid(j), Some((provider, resolved))) => {
+                Ok(Arc::from(provider.open_file(resolved, *j).await?))
+            }
+            (Slot::AllDebrid(_), None) => Err(SourceError::Unexpected("no link".into())),
         }
     }
 }
@@ -344,6 +436,97 @@ fn find_resolved(resolved: &ResolvedLink, want: &RemoteFileRef) -> Option<usize>
         .position(|f| f.name == want.name && f.path == want.path && same_size(f.size))
 }
 
+/// Opens one volume of a set: its bytes and how the job refers to it.
+type OpenVolume<'a> = Box<
+    dyn Fn(usize) -> BoxFuture<'a, Result<(Volume, RemoteFileRef), WorkerError>> + Send + Sync + 'a,
+>;
+
+fn rar_error(e: RarError) -> WorkerError {
+    match e {
+        RarError::Source(e) => WorkerError::Source(e),
+        e => WorkerError::Other(e.code().into()),
+    }
+}
+
+/// Name of the stored password of an archive (links and archives on this
+/// computer; an NZB brings its own).
+fn archive_secret(origin: &RemoteOrigin, first_volume: &str) -> String {
+    let id = crate::runner::stable_id(&["archive-password", &origin.key(), first_volume]);
+    format!("archive.{}.password", &id[..id.len().min(32)])
+}
+
+/// The password of an NZB (`<meta type="password">`).
+fn nzb_password(nzb: &Nzb) -> Option<String> {
+    nzb.meta
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case("password") && !v.is_empty())
+        .map(|(_, v)| v.clone())
+}
+
+/// Opens member `want` of the set of `volumes`, checking it is the same.
+async fn open_member(
+    archive: &ArchiveRef,
+    volumes: Vec<Volume>,
+    password: Option<&str>,
+    want: &RemoteFileRef,
+) -> Result<Arc<dyn ByteSource>, WorkerError> {
+    let missing = || WorkerError::Other("remote_file_missing".into());
+    let a = Archive::open(archive.kind.into(), volumes, password, &archive.member)
+        .await
+        .map_err(rar_error)?;
+    let i = a
+        .members
+        .iter()
+        .position(|m| m.name == archive.member && m.size == want.size)
+        .ok_or_else(missing)?;
+    Ok(Arc::new(a.source(i).map_err(rar_error)?))
+}
+
+/// Folders and file name of `path` under `root`, if it is under it.
+fn relative_parts(root: &Path, path: &Path) -> Option<(Vec<String>, String)> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    let name = parts.pop()?;
+    Some((parts, name))
+}
+
+/// Path on this computer of a file listed from `root`, refusing anything
+/// that is not a plain name.
+fn disk_path(root: &Path, f: &RemoteFileRef) -> Result<PathBuf, WorkerError> {
+    let mut p = root.to_path_buf();
+    for part in f.path.iter().chain(std::iter::once(&f.name)) {
+        if !clean_name(part) {
+            return Err(WorkerError::Other("remote_file_missing".into()));
+        }
+        p.push(part);
+    }
+    Ok(p)
+}
+
+fn disk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= MAX_DISK_FILES {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() && depth < 6 {
+            disk_files(&p, depth + 1, out);
+        } else if meta.is_file() {
+            out.push(p);
+        }
+    }
+}
+
 impl WorkerContext {
     /// Usenet account NZB articles are read from, plus the other download
     /// accounts asked for articles it lacks.
@@ -359,9 +542,172 @@ impl WorkerContext {
         Ok((nntp, fallbacks))
     }
 
+    /// The password for a set: the one given (stored for later when it
+    /// works), else the one stored when the set was added.
+    fn set_password(
+        &self,
+        origin: &RemoteOrigin,
+        first: &str,
+        given: Option<&str>,
+    ) -> Option<String> {
+        if let Some(p) = given.filter(|p| !p.is_empty()) {
+            return Some(p.to_string());
+        }
+        self.secrets
+            .get(&archive_secret(origin, first))
+            .ok()
+            .flatten()
+            .map(|s| s.expose().to_string())
+    }
+
+    /// Adds to `listing` the videos and subtitles inside the volume sets
+    /// among `candidates` (`(id, name)`), reading their headers through
+    /// `open`. Archives that cannot be read are counted.
+    async fn list_sets(
+        &self,
+        listing: &mut RemoteListing,
+        candidates: &[(usize, String)],
+        open: OpenVolume<'_>,
+        password: Option<&str>,
+        remember_password: bool,
+        opens: usize,
+    ) {
+        let opens = opens.clamp(1, MAX_VOLUME_OPENS);
+        let sets = reborn_rar::group_volumes(candidates);
+        let grouped: std::collections::HashSet<usize> = sets
+            .iter()
+            .flat_map(|s| s.volumes.iter().copied())
+            .collect();
+        // .7z, .zip, .7z.001…: not readable
+        listing.archives += candidates
+            .iter()
+            .filter(|(id, _)| !grouped.contains(id))
+            .count();
+        for set in sets {
+            if !set.complete {
+                listing.archives += 1;
+                continue;
+            }
+            let opening: Vec<_> = set.volumes.iter().map(|id| open(*id)).collect();
+            let opened: Result<Vec<(Volume, RemoteFileRef)>, WorkerError> =
+                stream::iter(opening).buffered(opens).try_collect().await;
+            let Ok(opened) = opened else {
+                listing.archives += 1;
+                continue;
+            };
+            let (volumes, refs): (Vec<Volume>, Vec<RemoteFileRef>) = opened.into_iter().unzip();
+            let first = refs[0].name.clone();
+            let password = self.set_password(&listing.origin, &first, password);
+            let kind = match set.kind {
+                SetKind::Rar => ArchiveKind::Rar,
+                SetKind::Split => ArchiveKind::Split,
+            };
+            let archive =
+                match Archive::open(set.kind, volumes, password.as_deref(), &set.name).await {
+                    Ok(a) => a,
+                    Err(RarError::NeedsPassword | RarError::WrongPassword) => {
+                        listing.locked += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "archive cannot be read");
+                        listing.archives += 1;
+                        continue;
+                    }
+                };
+            if remember_password
+                && let Some(p) = &password
+                && archive.members.iter().any(|m| m.encrypted)
+            {
+                let _ = crate::runner::store_secret(
+                    self.secrets.as_ref(),
+                    &archive_secret(&listing.origin, &first),
+                    reborn_core::Secret::new(p.clone()),
+                );
+            }
+            let mut unreadable = false;
+            let mut wanted = Vec::new();
+            for (i, m) in archive.members.iter().enumerate() {
+                let name = m.file_name();
+                if !clean_name(name) || m.size == 0 {
+                    continue;
+                }
+                let class = classify(name);
+                match class {
+                    FileClass::Other => continue,
+                    FileClass::Archive => {
+                        unreadable = true;
+                        continue;
+                    }
+                    _ if !m.stored => {
+                        unreadable = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                wanted.push((i, class));
+            }
+            // the container headers of several members at once (each one
+            // reads its own volumes)
+            let archive_ref = &archive;
+            let probes: Vec<_> = wanted
+                .iter()
+                .map(|&(i, class)| async move {
+                    let m = &archive_ref.members[i];
+                    if !matches!(class, FileClass::Video | FileClass::Unknown) {
+                        return (None, None);
+                    }
+                    match archive_ref.source(i) {
+                        Ok(source) => probe_source(&source, m.size, m.file_name()).await,
+                        Err(_) => (None, None),
+                    }
+                })
+                .collect();
+            let probed: Vec<_> = stream::iter(probes)
+                .buffered(MEMBER_PROBES.min(opens))
+                .collect()
+                .await;
+            for ((i, class), (sniffed_ext, media)) in wanted.into_iter().zip(probed) {
+                let m = &archive.members[i];
+                let name = m.file_name();
+                if class == FileClass::Unknown && sniffed_ext.is_none() {
+                    listing.skip(name);
+                    continue;
+                }
+                let mut folders = m.folders();
+                if folders.is_empty() {
+                    folders = refs[0].path.clone();
+                }
+                listing.files.push(RemoteListedFile {
+                    file: RemoteFileRef {
+                        index: refs[0].index,
+                        name: name.to_string(),
+                        path: folders,
+                        size: m.size,
+                        source_file_id: None,
+                        archive: Some(Box::new(ArchiveRef {
+                            kind,
+                            volumes: refs.clone(),
+                            member: m.name.clone(),
+                        })),
+                    },
+                    sniffed_ext,
+                    media,
+                });
+            }
+            if unreadable {
+                listing.archives += 1;
+            }
+        }
+    }
+
     /// Lists the videos and subtitles of an AllDebrid link and reads their
-    /// container headers in streaming.
-    pub async fn list_remote_link(&self, link: &str) -> Result<RemoteListing, WorkerError> {
+    /// container headers in streaming. `password` opens encrypted archives.
+    pub async fn list_remote_link(
+        &self,
+        link: &str,
+        password: Option<&str>,
+    ) -> Result<RemoteListing, WorkerError> {
         let link = link.trim();
         if reborn_provider_alldebrid::normalize_link(link).is_none()
             || crate::runner::is_nzb_index_link(link)
@@ -372,8 +718,14 @@ impl WorkerContext {
         let resolved = self
             .with_retries(LIST_ATTEMPTS, || provider.resolve(link))
             .await?;
-        let mut files = Vec::new();
-        let mut archives = 0;
+        let mut listing = RemoteListing {
+            origin: RemoteOrigin::AllDebrid { link: link.into() },
+            files: Vec::new(),
+            archives: 0,
+            locked: 0,
+            skipped: Vec::new(),
+        };
+        let mut candidates = Vec::new();
         for (i, f) in resolved.files.iter().enumerate().take(MAX_REMOTE_FILES) {
             if !clean_name(&f.name) {
                 continue;
@@ -381,7 +733,7 @@ impl WorkerContext {
             let class = classify(&f.name);
             match class {
                 FileClass::Archive => {
-                    archives += 1;
+                    candidates.push((i, f.name.clone()));
                     continue;
                 }
                 FileClass::Other => continue,
@@ -400,6 +752,7 @@ impl WorkerContext {
                 path: f.path.clone(),
                 size,
                 source_file_id: f.source_file_id.clone(),
+                archive: None,
             };
             let (sniffed_ext, media) = if matches!(class, FileClass::Video | FileClass::Unknown) {
                 match provider.open_file(&resolved, i).await {
@@ -410,34 +763,78 @@ impl WorkerContext {
                 (None, None)
             };
             if class == FileClass::Unknown && sniffed_ext.is_none() {
+                listing.skip(&f.name);
                 continue;
             }
-            files.push(RemoteListedFile {
+            listing.files.push(RemoteListedFile {
                 file,
                 sniffed_ext,
                 media,
             });
         }
-        Ok(RemoteListing {
-            origin: RemoteOrigin::AllDebrid { link: link.into() },
-            files,
-            archives,
-        })
+        if !candidates.is_empty() {
+            let (p, r) = (&provider, &resolved);
+            let open: OpenVolume<'_> = Box::new(move |i| {
+                Box::pin(async move {
+                    let f = &r.files[i];
+                    let size = match f.size {
+                        Some(s) => Some(s),
+                        None => crate::runner::server_size(p, r, i).await,
+                    };
+                    let size =
+                        size.ok_or_else(|| WorkerError::Other("remote_file_missing".into()))?;
+                    let source = self
+                        .with_retries(LIST_ATTEMPTS, || p.open_file(r, i))
+                        .await?;
+                    let file = RemoteFileRef {
+                        index: i,
+                        name: f.name.clone(),
+                        path: f.path.clone(),
+                        size,
+                        source_file_id: f.source_file_id.clone(),
+                        archive: None,
+                    };
+                    Ok((Volume::new(Arc::from(source), size), file))
+                })
+            });
+            self.list_sets(
+                &mut listing,
+                &candidates,
+                open,
+                password,
+                true,
+                VOLUME_OPENS,
+            )
+            .await;
+        }
+        Ok(listing)
     }
 
     /// Lists the videos and subtitles of an NZB file on this computer, with
-    /// their real names (read from the first article) and headers.
+    /// their real names (read from the first article) and headers. Archives
+    /// are opened with the NZB's password.
     pub async fn list_remote_nzb(&self, path: &Path) -> Result<RemoteListing, WorkerError> {
         let (nzb, sha256) = read_nzb(path)?;
         let (nntp, fallbacks) = self.download_nntp()?;
-        let mut files = Vec::new();
-        let mut archives = 0;
-        for (i, file) in nzb.files.into_iter().enumerate().take(MAX_REMOTE_FILES) {
+        let password = nzb_password(&nzb);
+        let mut listing = RemoteListing {
+            origin: RemoteOrigin::Nzb {
+                path: path.to_path_buf(),
+                sha256,
+            },
+            files: Vec::new(),
+            archives: 0,
+            locked: 0,
+            skipped: Vec::new(),
+        };
+        let mut candidates = Vec::new();
+        for (i, file) in nzb.files.iter().enumerate().take(MAX_REMOTE_FILES) {
             // Skip what the subject already says is not media, without
             // touching Usenet.
-            match classify(reborn_nzb::published_file_name(&file.subject)) {
+            let published = reborn_nzb::published_file_name(&file.subject);
+            match classify(published) {
                 FileClass::Archive => {
-                    archives += 1;
+                    candidates.push((i, published.to_string()));
                     continue;
                 }
                 FileClass::Other => continue,
@@ -455,7 +852,7 @@ impl WorkerContext {
             let class = classify(&name);
             match class {
                 FileClass::Archive => {
-                    archives += 1;
+                    candidates.push((i, name));
                     continue;
                 }
                 FileClass::Other => continue,
@@ -469,28 +866,158 @@ impl WorkerContext {
                 (None, None)
             };
             if class == FileClass::Unknown && sniffed_ext.is_none() {
+                listing.skip(&name);
                 continue;
             }
-            files.push(RemoteListedFile {
+            listing.files.push(RemoteListedFile {
                 file: RemoteFileRef {
                     index: i,
                     name,
                     path: Vec::new(),
                     size,
                     source_file_id: None,
+                    archive: None,
                 },
                 sniffed_ext,
                 media,
             });
         }
-        Ok(RemoteListing {
-            origin: RemoteOrigin::Nzb {
-                path: path.to_path_buf(),
-                sha256,
-            },
-            files,
-            archives,
-        })
+        if !candidates.is_empty() {
+            let (files, nntp, fallbacks) = (&nzb.files, &nntp, &fallbacks);
+            let open: OpenVolume<'_> = Box::new(move |i| {
+                Box::pin(async move {
+                    let (source, size, name) = self
+                        .with_retries(LIST_ATTEMPTS, || {
+                            NzbByteSource::inspect_with_fallbacks(
+                                nntp.clone(),
+                                fallbacks.clone(),
+                                files[i].clone(),
+                            )
+                        })
+                        .await?;
+                    let head = source.head();
+                    let mut volume =
+                        Volume::new(Arc::new(source.with_fetch(NzbFetch::SEQUENTIAL)), size);
+                    volume.head = Some(head);
+                    let file = RemoteFileRef {
+                        index: i,
+                        name,
+                        path: Vec::new(),
+                        size,
+                        source_file_id: None,
+                        archive: None,
+                    };
+                    Ok((volume, file))
+                })
+            });
+            // as many volumes at once as the download account allows
+            let opens = self
+                .source_profile()
+                .map(|p| p.connections())
+                .unwrap_or(VOLUME_OPENS);
+            self.list_sets(
+                &mut listing,
+                &candidates,
+                open,
+                password.as_deref(),
+                false,
+                opens,
+            )
+            .await;
+        }
+        Ok(listing)
+    }
+
+    /// Lists the videos and subtitles inside the archives (volume sets)
+    /// under `paths` (files or folders on this computer): one listing per
+    /// path that holds archives.
+    pub async fn list_disk_archives(
+        &self,
+        paths: &[PathBuf],
+        password: Option<&str>,
+    ) -> Result<Vec<RemoteListing>, WorkerError> {
+        let mut out = Vec::new();
+        for p in paths {
+            if !p.is_absolute() {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                continue;
+            };
+            let (root, mut files) = if meta.is_dir() {
+                let mut files = Vec::new();
+                disk_files(p, 0, &mut files);
+                (p.clone(), files)
+            } else if meta.is_file()
+                && reborn_rar::is_volume_name(&p.file_name().unwrap_or_default().to_string_lossy())
+            {
+                // one volume picked: its whole set comes along
+                let folder = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                let mut files = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&folder) {
+                    files = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|f| f.is_file())
+                        .collect();
+                }
+                (folder, files)
+            } else {
+                continue;
+            };
+            files.sort();
+            // volumes are grouped by folder: ids index `files`
+            let mut by_folder: std::collections::BTreeMap<PathBuf, Vec<(usize, String)>> =
+                Default::default();
+            for (i, f) in files.iter().enumerate() {
+                let name = f
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if classify(&name) == FileClass::Archive {
+                    let folder = f.parent().map(Path::to_path_buf).unwrap_or_default();
+                    by_folder.entry(folder).or_default().push((i, name));
+                }
+            }
+            if by_folder.is_empty() {
+                continue;
+            }
+            let mut listing = RemoteListing {
+                origin: RemoteOrigin::Disk { root: root.clone() },
+                files: Vec::new(),
+                archives: 0,
+                locked: 0,
+                skipped: Vec::new(),
+            };
+            for candidates in by_folder.values() {
+                let (files, root) = (&files, &root);
+                let open: OpenVolume<'_> = Box::new(move |i| {
+                    Box::pin(async move {
+                        let path = &files[i];
+                        let size = std::fs::metadata(path)?.len();
+                        let (folders, name) = relative_parts(root, path)
+                            .ok_or_else(|| WorkerError::Other("remote_file_missing".into()))?;
+                        let file = RemoteFileRef {
+                            index: i,
+                            name,
+                            path: folders,
+                            size,
+                            source_file_id: None,
+                            archive: None,
+                        };
+                        Ok((
+                            Volume::new(Arc::new(LocalFileSource::new(path)), size),
+                            file,
+                        ))
+                    })
+                });
+                self.list_sets(&mut listing, candidates, open, password, true, VOLUME_OPENS)
+                    .await;
+            }
+            out.push(listing);
+        }
+        Ok(out)
     }
 
     /// Opens the origin of a remote job for the files `wanted`, checking
@@ -509,14 +1036,31 @@ impl WorkerContext {
                 let resolved = self
                     .with_retries(max_attempts, || provider.resolve(link))
                     .await?;
-                let map = wanted
-                    .iter()
-                    .map(|w| find_resolved(&resolved, w).ok_or_else(missing))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(RemoteSources::AllDebrid {
-                    provider,
-                    resolved,
-                    map,
+                let mut files = Vec::with_capacity(wanted.len());
+                for w in wanted {
+                    let Some(archive) = &w.archive else {
+                        files.push(Slot::AllDebrid(
+                            find_resolved(&resolved, w).ok_or_else(missing)?,
+                        ));
+                        continue;
+                    };
+                    let mut volumes = Vec::new();
+                    for v in &archive.volumes {
+                        let j = find_resolved(&resolved, v).ok_or_else(missing)?;
+                        let source = self
+                            .with_retries(max_attempts, || provider.open_file(&resolved, j))
+                            .await?;
+                        volumes.push(Volume::new(Arc::from(source), v.size));
+                    }
+                    let first = &archive.volumes[0].name;
+                    let password = self.set_password(origin, first, None);
+                    files.push(Slot::Ready(
+                        open_member(archive, volumes, password.as_deref(), w).await?,
+                    ));
+                }
+                Ok(RemoteSources {
+                    alldebrid: Some((provider, resolved)),
+                    files,
                 })
             }
             RemoteOrigin::Nzb { path, sha256 } => {
@@ -524,25 +1068,81 @@ impl WorkerContext {
                 if &actual != sha256 {
                     return Err(WorkerError::Other("nzb_changed".into()));
                 }
+                let password = nzb_password(&nzb);
                 let (nntp, fallbacks) = self.download_nntp()?;
-                let mut sources: Vec<Arc<dyn ByteSource>> = Vec::with_capacity(wanted.len());
+                let open_file = |f: &RemoteFileRef| {
+                    let file = nzb.files.get(f.index).cloned();
+                    let (nntp, fallbacks, fetch) = (nntp.clone(), fallbacks.clone(), fetch.clone());
+                    let (name, size) = (f.name.clone(), f.size);
+                    async move {
+                        let file = file.ok_or_else(missing)?;
+                        let (source, got_size, got_name) = self
+                            .with_retries(max_attempts, || {
+                                NzbByteSource::inspect_with_fallbacks(
+                                    nntp.clone(),
+                                    fallbacks.clone(),
+                                    file.clone(),
+                                )
+                            })
+                            .await?;
+                        if got_size != size || got_name != name {
+                            return Err(missing());
+                        }
+                        let head = source.head();
+                        let mut v = Volume::new(Arc::new(source.with_fetch(fetch)), size);
+                        v.head = Some(head);
+                        Ok::<_, WorkerError>(v)
+                    }
+                };
+                let mut files = Vec::with_capacity(wanted.len());
                 for w in wanted {
-                    let file = nzb.files.get(w.index).ok_or_else(missing)?;
-                    let (source, size, name) = self
-                        .with_retries(max_attempts, || {
-                            NzbByteSource::inspect_with_fallbacks(
-                                nntp.clone(),
-                                fallbacks.clone(),
-                                file.clone(),
-                            )
-                        })
+                    let Some(archive) = &w.archive else {
+                        files.push(Slot::Ready(open_file(w).await?.source));
+                        continue;
+                    };
+                    let opening: Vec<_> = archive.volumes.iter().map(&open_file).collect();
+                    let volumes: Vec<Volume> = stream::iter(opening)
+                        .buffered(VOLUME_OPENS)
+                        .try_collect()
                         .await?;
-                    if size != w.size || name != w.name {
+                    files.push(Slot::Ready(
+                        open_member(archive, volumes, password.as_deref(), w).await?,
+                    ));
+                }
+                Ok(RemoteSources {
+                    alldebrid: None,
+                    files,
+                })
+            }
+            RemoteOrigin::Disk { root } => {
+                let open_file = |f: &RemoteFileRef| -> Result<Volume, WorkerError> {
+                    let path = disk_path(root, f)?;
+                    let size = std::fs::metadata(&path).map_err(|_| missing())?.len();
+                    if size != f.size {
                         return Err(missing());
                     }
-                    sources.push(Arc::new(source.with_fetch(fetch.clone())));
+                    Ok(Volume::new(Arc::new(LocalFileSource::new(path)), size))
+                };
+                let mut files = Vec::with_capacity(wanted.len());
+                for w in wanted {
+                    let Some(archive) = &w.archive else {
+                        files.push(Slot::Ready(open_file(w)?.source));
+                        continue;
+                    };
+                    let volumes = archive
+                        .volumes
+                        .iter()
+                        .map(open_file)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let password = self.set_password(origin, &archive.volumes[0].name, None);
+                    files.push(Slot::Ready(
+                        open_member(archive, volumes, password.as_deref(), w).await?,
+                    ));
                 }
-                Ok(RemoteSources::Nzb(sources))
+                Ok(RemoteSources {
+                    alldebrid: None,
+                    files,
+                })
             }
         }
     }
@@ -724,6 +1324,7 @@ mod tests {
             path: vec!["Folder".into()],
             size,
             source_file_id: id.map(str::to_string),
+            archive: None,
         };
         // the order changed since it was listed
         assert_eq!(

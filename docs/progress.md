@@ -322,8 +322,8 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   NFO…). Las cabeceras MKV/MP4 se leen en streaming con `StreamProbe` (como mucho 16 MiB
 >   del principio; en un MP4 con `moov` al final, también los últimos 8 MiB). Un nombre sin
 >   extensión se acepta si sus primeros bytes son de un contenedor de vídeo.
-> - Los comprimidos y partidos (`.rar`, `.r00`, `.001`, `.7z`…) se cuentan y se avisan, pero
->   todavía no se suben (es la propuesta «archivos partidos», pendiente).
+> - Los comprimidos y partidos se abren desde 2026-12-15 (ver la entrada siguiente); solo se
+>   cuentan y avisan los que no se pueden leer (comprimidos de verdad, incompletos, `.7z`/`.zip`).
 > - Renombrador: `Session::add_remote` agrupa e identifica los archivos remotos con la misma
 >   lógica que `scan` (dividido en recogida + `ingest`, sin cambiar su comportamiento), sobre
 >   rutas ficticias que nunca se leen ni se escriben; `upload_plan` lleva el origen y qué
@@ -343,6 +343,36 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   antiguos. UI revisada con `VITE_MOCK=1`.
 > - **Sin validar con servicios reales**: enlace y magnet con AllDebrid real, NZB de un
 >   indexador real (nombres ofuscados, artículos que faltan en una cuenta y están en otra).
+
+> **«Subir» desde RAR en volúmenes y archivos partidos (2026-12-15)** — **Implementado y
+> simulado; sin validar con servicios reales**: los `.partNN.rar`, `.rar`+`.rNN` y `.001`…
+> de un NZB, de un enlace de AllDebrid o del disco (al añadir archivos o carpetas) se abren
+> sin extraer ni descomprimir nada: cada vídeo o subtítulo de dentro es un elemento más, con su
+> nombre real, y se sube en streaming leyendo de los volúmenes.
+> - Crate nuevo `crates/rar` (`reborn-rar`, código propio a partir de la nota técnica pública de
+>   RARLAB; UnRAR no es compatible con GPL): cabeceras RAR 5 y RAR 4, miembros **guardados**
+>   (método 0), AES-256 de RAR 5 con cabeceras cifradas (PBKDF2-HMAC-SHA256, comprobación de
+>   contraseña), CBC continuo entre volúmenes y lectura desde cualquier posición
+>   (`MemberSource: ByteSource`). Un `.001` es la concatenación de sus partes. Los comprimidos
+>   de verdad se listan como no legibles (un descompresor posible: el RAR 5 de `compcol`, MIT).
+> - Contraseña: la del `<meta type="password">` del NZB; para enlaces y archivos del disco la
+>   UI la pide («Abrir») y se guarda en el almacén de secretos (`archive.<id>.password`).
+> - Trabajos: `RemoteFileRef.archive` (volúmenes + ruta dentro) y origen `RemoteOrigin::Disk`
+>   para los del disco; trabajos antiguos siguen cargando. `NzbByteSource` guarda los primeros
+>   64 KiB del primer artículo para no pedirlo dos veces; las cabeceras cuestan una lectura por
+>   volumen (8 volúmenes a la vez).
+> - Comprobado con las cabeceras reales de dos NZB (RAR 5, cabeceras cifradas, método 0): el
+>   lector las descifra con la contraseña del NZB y rechaza una incorrecta; los datos
+>   descifrados empiezan por la firma EBML de un MKV. Sin subida real todavía.
+> - Listar un NZB con 99 volúmenes tarda 10–18 s (medido con dos NZB reales, solo lectura):
+>   una lectura por volumen, tantos volúmenes a la vez como conexiones tenga la cuenta de
+>   descarga (máx. 32), cabeceras de 4 vídeos a la vez y en rangos crecientes desde 1 MiB.
+> - Solo se sube vídeo reproducible: lo demás que no es un extra habitual (una imagen de disco
+>   `.iso` de un «COMPLETE BLURAY», un tipo desconocido) se nombra en un aviso al añadir.
+> - Pruebas: unitarias del crate (RAR 5 con y sin AES, RAR 4, `.001`, volumen que falta,
+>   contraseña incorrecta, rangos que cruzan volúmenes y bloques, una lectura por volumen) y
+>   `encrypted_rar_volumes_in_an_nzb_are_uploaded_as_one_file`,
+>   `archives_on_disk_are_uploaded_as_single_files` (worker, NNTP simulado). UI con `VITE_MOCK=1`.
 
 > **Renombrador multimedia (pestaña de la app de escritorio, 2026-12-03)** — **Simulado**:
 > renombrado local de películas y series que reproduce tinyMediaManager 3.1.18 con los
@@ -667,8 +697,9 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   coordinado procesa un trabajo cada vez).
 - Pestaña «Subir»: entrega real validada con una película (TMDB); falta validar
   series con TheTVDB y la detección de un duplicado real con el coordinador.
-- «Subir» desde enlace de AllDebrid o NZB: validar con servicios reales. Siguen
-  pendientes las propuestas de archivos partidos (`.rar` sin compresión y `.001`
-  unidos en streaming) y de origen Telegram.
+- «Subir» desde enlace de AllDebrid o NZB y desde RAR en volúmenes: validar con
+  servicios reales (un NZB con RAR 5 cifrado de verdad). Pendientes: RAR comprimido
+  (descompresor RAR 5 secuencial), RAR 4 cifrado, magnets que AllDebrid aún prepara y
+  el origen Telegram.
 - Renombrador multimedia: validar con claves reales de TMDB/TheTVDB y con las
   instalaciones de la release (macOS, Windows y Linux) que la `libmediainfo` incluida carga.

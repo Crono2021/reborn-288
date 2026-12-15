@@ -6,12 +6,12 @@
 // When joined, supported metadata is shared after duplicate checking.
 // Items may also come from an AllDebrid link or an NZB: their files are
 // streamed to Usenet while uploading, never downloaded to disk.
-import { AlertTriangle, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Notice, Section } from "../components/ui";
 import type { FixTarget } from "../lib/errors";
-import { formatBytes, ipc, onFileDrop, pickPaths, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type RemoteAddReport, type RemoteOrigin, type RenamerState, type ScanMode, type UsenetProfile } from "../lib/ipc";
+import { formatBytes, ipc, onFileDrop, pickPaths, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type ArchiveKind, type RemoteAddReport, type RemoteOrigin, type RenamerState, type ScanMode, type UsenetProfile } from "../lib/ipc";
 import { cx, errorText, ItemSheet, matchLine, StatusBadge, techLine, useProblem } from "./MediaRenamer";
 
 const ACCOUNT_KEY = "reborn.upload.account";
@@ -32,15 +32,35 @@ const uploadTone: Record<LocalUploadState, string> = {
 
 const isNzb = (p: string) => /\.nzb$/i.test(p);
 
-/** Where an item or upload is streamed from (AllDebrid or NZB). */
+/** Where an item or upload is streamed from (AllDebrid or NZB). Archives on
+ * this computer show only their {@link ArchiveBadge}. */
 function OriginBadge({ origin }: { origin: RemoteOrigin }) {
   const { t } = useTranslation();
+  if (origin === "disk") return null;
   return (
     <span title={t(`upload.remote.originTitle.${origin}`)} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:ring-sky-900/60">
       {origin === "nzb" ? <Newspaper size={11} /> : <Link2 size={11} />}
       {t(`upload.remote.origin.${origin}`)}
     </span>
   );
+}
+
+/** A file read from inside a .rar set or joined from .001 pieces. */
+function ArchiveBadge({ kind }: { kind: ArchiveKind }) {
+  const { t } = useTranslation();
+  return (
+    <span title={t(`upload.remote.archiveTitle.${kind}`)} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-700 ring-1 ring-stone-200 dark:bg-stone-800/60 dark:text-stone-300 dark:ring-stone-700">
+      <Archive size={11} />
+      {t(`upload.remote.archive.${kind}`)}
+    </span>
+  );
+}
+
+/** Encrypted archives whose password is asked for: how to add them again. */
+interface Locked {
+  label: string;
+  count: number;
+  retry: (password: string) => Promise<RemoteAddReport>;
 }
 
 /** Accounts, coordinator and metadata keys live in the global settings. */
@@ -61,6 +81,9 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   // AllDebrid link being typed (the field shows while `linkOpen`)
   const [linkOpen, setLinkOpen] = useState(false);
   const [link, setLink] = useState("");
+  // encrypted archives waiting for their password
+  const [locked, setLocked] = useState<Locked | null>(null);
+  const [password, setPassword] = useState("");
 
   useEffect(() => {
     ipc.getConfig().then((c) => setAccounts(uploadAccounts(c))).catch(() => {});
@@ -132,18 +155,35 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
       }
       return s;
     });
+    // videos inside .rar sets and .001 pieces, read without extracting
+    await addRemote("scan", () => uploads.addArchives(rest, mode), {
+      quiet: true,
+      retry: (pw) => uploads.addArchives(rest, mode, pw),
+    });
   }
 
-  /** Adds an AllDebrid link or NZBs, then identifies what was added. */
-  async function addRemote(label: string, f: () => Promise<RemoteAddReport>): Promise<boolean> {
+  /** Adds an AllDebrid link, NZBs or archives, then identifies what was
+   * added. `quiet`: say nothing when there was nothing to add. `retry`
+   * adds again with the password of encrypted archives. */
+  async function addRemote(
+    label: string,
+    f: () => Promise<RemoteAddReport>,
+    opts: { quiet?: boolean; retry?: (password: string) => Promise<RemoteAddReport> } = {},
+  ): Promise<boolean> {
     setBusy(label);
-    setMessage(null);
+    if (!opts.quiet) setMessage(null);
     try {
       const r = await f();
       setSt(r.state);
+      const lockedCount = r.locked ?? 0;
+      setLocked(lockedCount && opts.retry ? { label, count: lockedCount, retry: opts.retry } : null);
+      const skipped = r.skipped ?? [];
+      if (opts.quiet && !r.added && !r.archives && !lockedCount && !skipped.length) return false;
       const text = [r.added ? t("upload.remote.added", { n: r.added }) : t("upload.remote.nothing")];
       if (r.archives) text.push(t("upload.remote.archives", { n: r.archives }));
-      setMessage({ tone: !r.added ? "bad" : r.archives ? "info" : "good", text: text.join(" ") });
+      if (lockedCount) text.push(t(opts.retry ? "upload.remote.lockedAsk" : "upload.remote.locked", { n: lockedCount }));
+      if (skipped.length) text.push(t("upload.remote.skipped", { n: skipped.length, names: skipped.join(", ") }));
+      setMessage({ tone: !r.added ? "bad" : r.archives || lockedCount || skipped.length ? "info" : "good", text: text.join(" ") });
       const ids = r.state.items.filter((i) => !i.chosen).map((i) => i.id);
       if (r.added && ids.length && (r.state.keys.tmdb || r.state.keys.tvdb)) {
         setBusy("identify");
@@ -164,7 +204,17 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   async function submitLink() {
     const value = link.trim();
     if (!value) return;
-    if (await addRemote("link", () => uploads.addLink(value, mode))) {
+    if (await addRemote("link", () => uploads.addLink(value, mode), { retry: (pw) => uploads.addLink(value, mode, pw) })) {
+      setLink("");
+      setLinkOpen(false);
+    }
+  }
+
+  async function unlock() {
+    if (!locked || !password) return;
+    const { label, retry } = locked;
+    setPassword("");
+    if ((await addRemote(label, () => retry(password), { retry })) && label === "link") {
       setLink("");
       setLinkOpen(false);
     }
@@ -319,6 +369,32 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         </form>
       )}
 
+      {locked && (
+        <form
+          className="flex flex-wrap items-end gap-2 rounded-2xl border border-line bg-card p-3 shadow-card"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void unlock();
+          }}
+        >
+          <label className="flex min-w-60 flex-1 flex-col gap-1 text-[13px] text-muted">
+            {t("upload.remote.passwordLabel", { n: locked.count })}
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoFocus
+              autoComplete="off"
+              className="h-10 rounded-xl border border-line bg-field px-3 text-sm text-ink focus:border-violet-500 focus:outline-none"
+            />
+          </label>
+          <Button type="submit" icon={<KeyRound size={16} />} loading={busy === locked.label} disabled={!!busy || !password}>
+            {t("upload.remote.unlock")}
+          </Button>
+          <Button type="button" variant="ghost" aria-label={t("common.cancel")} icon={<X size={16} />} disabled={!!busy} onClick={() => setLocked(null)} />
+        </form>
+      )}
+
       {confirm && (
         <Notice
           tone="warn"
@@ -385,6 +461,7 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
                     </span>
                     <StatusBadge status={it.status} />
                     {it.origin && <OriginBadge origin={it.origin} />}
+                    {it.archive && <ArchiveBadge kind={it.archive} />}
                   </div>
                   <div className="mt-1 flex items-center gap-2">
                     <ArrowRight size={14} className="shrink-0 text-violet-500" />

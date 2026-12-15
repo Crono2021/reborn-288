@@ -167,7 +167,8 @@ function renamerMock() {
   const state = () => structuredClone({ items, options, can_undo: undo.length > 0, keys, mediainfo_library: null, mediainfo_version: null });
   return (cmd: string, a: Record<string, unknown>) => {
     switch (cmd) {
-      case "plugin:dialog|open": return ["/Users/demo/Descargas"];
+      // `localStorage["mock.dialog"]` (a JSON list) picks other paths
+      case "plugin:dialog|open": return JSON.parse(localStorage.getItem("mock.dialog") ?? '["/Users/demo/Descargas"]');
       case "mr_scan": if (!items.length) items = sample(); return state();
       case "mr_clear": items = []; undo = []; return state();
       case "mr_remove": items = items.filter((i) => !(a.ids as number[]).includes(i.id)); return state();
@@ -228,14 +229,18 @@ function renamerMock() {
       case "mr_history": return structuredClone(history.slice(0, Number(a?.limit ?? 100)));
       // «Subir» from an AllDebrid link or an NZB (mock only: see uploadMock)
       case "mock_add_remote": {
-        const origin = a.origin as "alldebrid" | "nzb";
+        const origin = a.origin as "alldebrid" | "nzb" | "disk";
         const id = Math.max(0, ...items.map((i) => i.id)) + 1;
-        const added: Item[] = origin === "alldebrid"
+        const archive = (a.archive as "rar" | "split" | undefined) ?? undefined;
+        const added: Item[] = origin === "disk"
+          ? [{ id, kind: "movie", origin, archive, folder: "Dune.Part.Two.2024.1080p", original: "Dune.Part.Two.2024.1080p.mkv", proposed: "Dune Parte dos (2024) 1080p EAC3.mkv", moves: [{ from: "Dune.Part.Two.2024.1080p/Dune.Part.Two.2024.1080p.mkv", to: "/b/d", from_name: "Dune.Part.Two.2024.1080p.mkv", to_name: "Dune Parte dos (2024) 1080p EAC3.mkv" }], title: "Dune: Parte dos", year: 2024, season: -1, episodes: [], details: { ...det("1080p", "EAC3"), size: 14.2e9 }, candidates: [cand("693134", "Dune: Parte dos", 2024, 1)], chosen: cand("693134", "Dune: Parte dos", 2024, 1), auto_chosen: true, status: "ready", problem: null }]
+          : origin === "alldebrid"
           ? [{ id, kind: "movie", origin, folder: "Oppenheimer.2023.2160p.UHD.BluRay", original: "Oppenheimer.2023.2160p.UHD.BluRay.mkv", proposed: "Oppenheimer (2023) 2160p HDR10 DTS-HD MA.mkv", moves: [{ from: "Oppenheimer.2023.2160p.UHD.BluRay/Oppenheimer.2023.2160p.UHD.BluRay.mkv", to: "/b/o", from_name: "Oppenheimer.2023.2160p.UHD.BluRay.mkv", to_name: "Oppenheimer (2023) 2160p HDR10 DTS-HD MA.mkv" }], title: "Oppenheimer", year: 2023, season: -1, episodes: [], details: { ...det("2160p", "DTS-HD MA"), size: 61.3e9 }, candidates: [cand("872585", "Oppenheimer", 2023, 1)], chosen: cand("872585", "Oppenheimer", 2023, 1), auto_chosen: true, status: "ready", problem: null }]
           : [{ id, kind: "movie", origin, folder: "", original: "a8f3k2j1h9q7.mkv", proposed: "Perfect Days (2023) 1080p EAC3.mkv", moves: [{ from: "a8f3k2j1h9q7.mkv", to: "/b/p", from_name: "a8f3k2j1h9q7.mkv", to_name: "Perfect Days (2023) 1080p EAC3.mkv" }], title: "Perfect Days", year: 2023, season: -1, episodes: [], details: { ...det("1080p", "EAC3"), size: 7.9e9, container_title: "Perfect Days (2023)" }, match_source: "container_title", candidates: [cand("976893", "Perfect Days", 2023, 1)], chosen: cand("976893", "Perfect Days", 2023, 1), auto_chosen: true, status: "ready", problem: null }];
         const archives = a.archives as number;
+        if (archive) for (const it of added) it.archive = archive;
         if (!a.none) items.push(...added);
-        return { added: a.none ? 0 : added.length, archives, state: state() };
+        return { added: a.none ? 0 : added.length, archives, locked: (a.locked as number) ?? 0, state: state() };
       }
       default: return state();
     }
@@ -296,13 +301,31 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
         return list[list.length - 1].id;
       }
       case "up_dismiss": { const before = list.length; list = list.filter((x) => x.id !== a.id || ["queued", "running"].includes(view(x).state)); return list.length !== before; }
-      // a link containing "rar" only has archives; "bad" is not supported
+      // a link with "rar" holds a .rar set; "lock" an encrypted one (password
+      // "pw"); "7z" only an archive that cannot be read; "bad" is not supported
       case "up_add_link": {
         const link = String(a.link);
         if (link.includes("bad")) throw "unsupported_link";
-        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "alldebrid", archives: link.includes("rar") ? 3 : 0, none: link.includes("rar") })), 900));
+        const lockedOut = link.includes("lock") && a.password !== "pw";
+        const archive = link.includes("rar") || link.includes("lock") ? "rar" : undefined;
+        const none = lockedOut || link.includes("7z");
+        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "alldebrid", archive, archives: link.includes("7z") ? 1 : 0, locked: lockedOut ? 1 : 0, none })), 900));
       }
-      case "up_add_nzb": return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "nzb", archives: 1 })), 900));
+      // like the real NZBs with a password: RAR volumes opened with it
+      // one named "COMPLETE" is a full disc: only an .iso inside
+      case "up_add_nzb": {
+        const disc = (a.paths as string[]).some((p) => p.includes("COMPLETE"));
+        if (disc) return new Promise((ok) => setTimeout(() => ok({ ...(mr("mock_add_remote", { origin: "nzb", archives: 0, none: true }) as object), skipped: ["Movie.2026.COMPLETE.UHD.BLURAY.iso"] }), 900));
+        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "nzb", archive: "rar", archives: 0 })), 900));
+      }
+      // archives under the dropped paths: a path with "rar" or "001" holds a
+      // set; one with "lock" is encrypted (password "pw")
+      case "up_add_archives": {
+        const paths = (a.paths as string[]).join(" ");
+        if (!/rar|001|lock/.test(paths)) return mr("mock_add_remote", { origin: "disk", archives: 0, none: true });
+        const lockedOut = paths.includes("lock") && a.password !== "pw";
+        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "disk", archive: paths.includes("001") ? "split" : "rar", archives: 0, locked: lockedOut ? 1 : 0, none: lockedOut })), 600));
+      }
       default: return null;
     }
   };

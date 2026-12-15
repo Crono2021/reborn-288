@@ -15,6 +15,7 @@ reborn-providers = { workspace = true }
 reborn-provider-alldebrid = { workspace = true }
 reborn-transfer = { workspace = true }
 reborn-media = { workspace = true }
+reborn-rar = { workspace = true }
 reborn-updater = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -36,6 +37,7 @@ async-trait = { workspace = true }
 crc32fast = { workspace = true }
 
 [dev-dependencies]
+reborn-rar = { workspace = true, features = ["test-writer"] }
 reqwest = { workspace = true }
 reborn-testkit = { workspace = true }
 tempfile = { workspace = true }

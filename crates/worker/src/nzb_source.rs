@@ -81,8 +81,13 @@ pub struct NzbByteSource {
     /// Decoded size of the first part: every part but the last has this size
     /// in practice, which lets `open(offset)` start at the right segment.
     part_len: u64,
+    /// Start of the file (from the first article), for readers of headers.
+    head: Bytes,
     fetch: NzbFetch,
 }
+
+/// Bytes of the first article kept by [`NzbByteSource::inspect`].
+const HEAD_BYTES: usize = 64 * 1024;
 
 impl NzbByteSource {
     /// Reads the first article for the original size and name. The remaining
@@ -140,9 +145,15 @@ impl NzbByteSource {
             size,
             name: name.clone(),
             part_len: part.data.len() as u64,
+            head: Bytes::copy_from_slice(&part.data[..part.data.len().min(HEAD_BYTES)]),
             fetch: NzbFetch::default(),
         };
         Ok((source, size, name))
+    }
+
+    /// The first bytes of the file, read by `inspect` (up to 64 KiB).
+    pub fn head(&self) -> Bytes {
+        self.head.clone()
     }
 
     /// Sets how many connections and pipelined commands download articles.
