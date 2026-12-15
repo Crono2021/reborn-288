@@ -924,6 +924,527 @@ async fn remote_link_files_are_streamed_with_normalized_names() {
     assert_eq!(err.to_string(), "remote_file_missing");
 }
 
+/// Separate hoster links can supply the volumes of one RAR set.
+#[tokio::test]
+async fn remote_hoster_links_are_uploaded_as_one_rar_set() {
+    use reborn_rar::writer::{Entry, rar5};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    let video = synthetic::bytes(17, 0, 470_003);
+    let volumes = rar5(
+        &[Entry {
+            name: "Travel.2005.mkv",
+            data: &video,
+        }],
+        160_000,
+        None,
+        0,
+    );
+    assert_eq!(volumes.len(), 3);
+    let links: Vec<_> = volumes
+        .into_iter()
+        .enumerate()
+        .map(|(i, data)| {
+            let size = data.len() as u64;
+            let url = e
+                .origin
+                .add(&format!("part{i}"), FileSpec::from_bytes(data));
+            let link = format!("https://hoster.example/?volume-{i}");
+            e.ad.add_link(
+                &link,
+                MockLink {
+                    filename: format!("Travel.Part{}.rar", i + 1),
+                    size,
+                    download_urls: vec![url],
+                    delayed_polls: 0,
+                    error: None,
+                },
+            );
+            link
+        })
+        .collect();
+
+    // Both a missing last volume (found in the RAR) and a gap in the names
+    // should be reported as missing volumes.
+    for input in [links[0].clone(), format!("{}\n{}", links[0], links[2])] {
+        let listing = e.ctx.list_remote_link(&input, None).await.unwrap();
+        assert!(listing.files.is_empty());
+        assert_eq!((listing.archives, listing.locked), (0, 0));
+        assert_eq!(listing.incomplete.len(), 1);
+        assert!(listing.incomplete[0].starts_with("Travel"));
+    }
+
+    let pasted = format!("{}\r\n{}\n{}  {}", links[2], links[0], links[1], links[0]);
+    let listing = e.ctx.list_remote_link(&pasted, None).await.unwrap();
+    assert!(listing.incomplete.is_empty());
+    assert_eq!((listing.archives, listing.locked), (0, 0));
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    assert_eq!(file.name, "Travel.2005.mkv");
+    assert_eq!(file.size, video.len() as u64);
+    assert_eq!(file.archive.as_ref().unwrap().volumes.len(), links.len());
+    assert_eq!(
+        e.ctx
+            .list_remote_link(&links.join("\n"), None)
+            .await
+            .unwrap()
+            .origin
+            .key(),
+        listing.origin.key()
+    );
+
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: file.name.clone(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin),
+    };
+    // Upload uses the persisted origin and its own resolution of the links.
+    let job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.files[0].sha256, synthetic::sha256_hex(17, 470_003));
+}
+
+#[tokio::test]
+async fn remote_direct_file_is_uploaded_without_alldebrid_or_ranges() {
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    e.ctx.secrets.delete(names::ALLDEBRID_API_KEY).unwrap();
+    let name = "Travel (2005).mkv";
+    let size = 340_003;
+    let mut spec = FileSpec::new(size, 23);
+    spec.range_support = false;
+    spec.content_disposition = Some(format!("attachment; filename=\"{name}\""));
+    let url = e.origin.add("download", spec);
+    let link = format!("{url}?token=mock-signed-download");
+    let listing = e.ctx.list_remote_direct(&link, None).await.unwrap();
+    assert_eq!(listing.origin.kind(), "direct");
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    assert_eq!(file.name, name);
+    assert_eq!(file.size, size);
+
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: name.into(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin),
+    };
+    let job_json = serde_json::to_string(&job).unwrap();
+    assert!(!job_json.contains(&url));
+    assert!(!job_json.contains("mock-signed-download"));
+    let job = serde_json::from_str(&job_json).unwrap();
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    let expected = synthetic::sha256_hex(23, size);
+    assert_eq!(manifest.files[0].sha256, expected);
+    let nzb = Nzb::parse(done.nzb_xml.as_bytes()).unwrap();
+    let nntp = e.ctx.nntp_config(e.ctx.profile().unwrap()).unwrap();
+    let downloaded = reborn_transfer::verify::download_file(&nntp, &nzb.files[0], None)
+        .await
+        .unwrap();
+    assert_eq!(downloaded.sha256, expected);
+    assert_eq!(e.ad.unlock_count(&link), 0);
+}
+
+#[tokio::test]
+async fn remote_direct_rejects_html_and_respects_the_network_policy() {
+    let mut e = env(Default::default()).await;
+    let mut spec = FileSpec::from_bytes(b"<html>file landing page</html>".as_slice());
+    spec.content_type = "text/html";
+    let url = e.origin.add("page", spec);
+    let result = e.ctx.list_remote_direct(&url, None).await.unwrap_err();
+    assert_eq!(result.to_string(), "direct_link_not_file");
+
+    e.ctx.overrides.policy = NetPolicy::STRICT;
+    let result = e
+        .ctx
+        .list_remote_direct("https://127.0.0.1/download.mkv", None)
+        .await
+        .unwrap_err();
+    assert_eq!(result.to_string(), "direct_link_invalid");
+    assert_eq!(e.nntp.article_count(), 0);
+}
+
+#[tokio::test]
+async fn remote_direct_rar_volumes_are_streamed_as_one_file() {
+    use reborn_rar::writer::{Entry, rar5};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    e.ctx.secrets.delete(names::ALLDEBRID_API_KEY).unwrap();
+    let size = 310_003;
+    let video = synthetic::bytes(24, 0, size);
+    let links: Vec<_> = rar5(
+        &[Entry {
+            name: "Travel (2005).mkv",
+            data: &video,
+        }],
+        160_000,
+        None,
+        0,
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(i, data)| {
+        let name = format!("Travel.part{}.rar", i + 1);
+        e.origin.add(&name, FileSpec::from_bytes(data))
+    })
+    .collect();
+
+    let first = e.ctx.list_remote_direct(&links[0], None).await.unwrap();
+    assert_eq!(first.incomplete, ["Travel.part1.rar"]);
+    assert!(first.files.is_empty());
+
+    e.origin
+        .update("Travel.part1.rar", |spec| spec.range_support = false);
+    let result = e.ctx.list_remote_direct(&links[0], None).await.unwrap_err();
+    assert_eq!(result.to_string(), "direct_ranges_required");
+    e.origin
+        .update("Travel.part1.rar", |spec| spec.range_support = true);
+
+    let listing = e
+        .ctx
+        .list_remote_direct(&links.join("\n"), None)
+        .await
+        .unwrap();
+    assert!(listing.incomplete.is_empty());
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    assert_eq!(file.archive.as_ref().unwrap().volumes.len(), links.len());
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: file.name.clone(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin),
+    };
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&done.manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest.files[0].sha256,
+        synthetic::sha256_hex(24, size as u64)
+    );
+}
+
+#[tokio::test]
+async fn remote_direct_without_ranges_downloads_only_after_consent() {
+    use reborn_rar::writer::{Entry, rar5};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+
+    let e = env(Default::default()).await;
+    e.ctx.secrets.delete(names::ALLDEBRID_API_KEY).unwrap();
+    let video_size = 280_003;
+    let video = synthetic::bytes(25, 0, video_size);
+    let password = "test-archive-password";
+    let volumes = rar5(
+        &[Entry {
+            name: "Travel (2005).mkv",
+            data: &video,
+        }],
+        150_000,
+        Some(password),
+        4,
+    );
+    assert_eq!(volumes.len(), 2);
+    let mut links = Vec::new();
+    for (i, data) in volumes.iter().enumerate() {
+        let name = format!("Travel.part{}.rar", i + 1);
+        let mut spec = FileSpec::from_bytes(data.clone());
+        spec.range_support = i > 0;
+        spec.reject_ranges = i == 0;
+        links.push(e.origin.add(&name, spec));
+    }
+    let input = links.join("\n");
+
+    let mut unsupported = FileSpec::from_bytes(b"unsupported archive".as_slice());
+    unsupported.range_support = false;
+    let unsupported = e.origin.add("Unsupported.7z", unsupported);
+    let listing = e.ctx.list_remote_direct(&unsupported, None).await.unwrap();
+    assert_eq!(listing.archives, 1);
+    assert!(listing.files.is_empty());
+
+    let error = e.ctx.list_remote_direct(&input, None).await.unwrap_err();
+    assert_eq!(error.to_string(), "direct_ranges_required");
+    let cache = e.ctx.paths.data_dir.join("direct-downloads");
+    assert!(!cache.exists());
+    assert_eq!(e.nntp.article_count(), 0);
+
+    let (listings, downloaded_path) = e
+        .ctx
+        .list_remote_direct_with_fallback(&input, None, true)
+        .await
+        .unwrap();
+    let path = downloaded_path.expect("approved download folder");
+    assert!(path.starts_with(&cache));
+    assert_eq!(
+        listings.iter().map(|listing| listing.locked).sum::<usize>(),
+        1
+    );
+    assert!(listings.iter().all(|listing| listing.files.is_empty()));
+    assert_eq!(e.nntp.article_count(), 0, "adding links must not publish");
+    for (i, data) in volumes.iter().enumerate() {
+        assert_eq!(
+            &std::fs::read(path.join(format!("Travel.part{}.rar", i + 1))).unwrap(),
+            data
+        );
+    }
+
+    // The password retry opens the saved volumes, even if the URLs expire.
+    e.origin.state.files.lock().unwrap().clear();
+    let listings = e
+        .ctx
+        .list_disk_archives(std::slice::from_ref(&path), Some(password))
+        .await
+        .unwrap();
+    assert_eq!(listings.len(), 1);
+    let listing = &listings[0];
+    assert_eq!(listing.files.len(), 1);
+    let file = &listing.files[0].file;
+    let job = LocalJob {
+        title: "Travel".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: file.name.clone(),
+            folder: vec![],
+            remote: Some(file.clone()),
+            media_info: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin.clone()),
+    };
+    let done = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let nzb = Nzb::parse(done.nzb_xml.as_bytes()).unwrap();
+    let nntp = e.ctx.nntp_config(e.ctx.profile().unwrap()).unwrap();
+    let downloaded = reborn_transfer::verify::download_file(&nntp, &nzb.files[0], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        downloaded.sha256,
+        synthetic::sha256_hex(25, video_size as u64)
+    );
+}
+
+#[tokio::test]
+async fn remote_direct_zip_streams_or_saves_after_consent() {
+    use reborn_worker::local_remote::{ArchiveKind, RemoteOrigin};
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+    use std::io::{Cursor, Write};
+    use zip::CompressionMethod;
+    use zip::write::SimpleFileOptions;
+
+    let e = env(Default::default()).await;
+    e.ctx.secrets.delete(names::ALLDEBRID_API_KEY).unwrap();
+    let size = 280_003;
+    let file_name = "Travel (2005).mkv";
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        format!("Travel/{file_name}"),
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .large_file(true),
+    )
+    .unwrap();
+    zip.write_all(&synthetic::bytes(27, 0, size)).unwrap();
+    zip.start_file(
+        "Travel/Compressed.mkv",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+    )
+    .unwrap();
+    zip.write_all(b"compressed member").unwrap();
+    let archive = zip.finish().unwrap().into_inner();
+    let mut spec = FileSpec::from_bytes(archive.clone());
+    spec.content_disposition = Some("attachment; filename=Travel.zip".into());
+    spec.content_type = "application/zip";
+    let link = e.origin.add("archive", spec);
+
+    let ranged = e.ctx.list_remote_direct(&link, None).await.unwrap();
+    assert!(matches!(ranged.origin, RemoteOrigin::Direct { .. }));
+    assert_eq!(ranged.files.len(), 1);
+    assert_eq!(ranged.archives, 1, "the deflated member was skipped");
+    let cache = e.ctx.paths.data_dir.join("direct-downloads");
+    assert!(!cache.exists());
+
+    // This origin advertises ranges but sends 200 with the whole archive.
+    e.origin.update("archive", |spec| {
+        spec.range_support = false;
+        spec.advertise_ranges = true;
+    });
+    let error = e.ctx.list_remote_direct(&link, None).await.unwrap_err();
+    assert_eq!(error.to_string(), "direct_ranges_required");
+    assert!(!cache.exists());
+    assert_eq!(e.nntp.article_count(), 0);
+
+    let (listings, path) = e
+        .ctx
+        .list_remote_direct_with_fallback(&link, None, true)
+        .await
+        .unwrap();
+    let path = path.expect("downloaded ZIP folder");
+    assert_eq!(std::fs::read(path.join("Travel.zip")).unwrap(), archive);
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+    let saved = listings
+        .into_iter()
+        .find(|listing| listing.origin == RemoteOrigin::Disk { root: path.clone() })
+        .unwrap();
+    assert_eq!(saved.archives, 1);
+    assert_eq!(saved.files.len(), 1);
+    assert_eq!(
+        e.nntp.article_count(),
+        0,
+        "preparing links does not publish"
+    );
+
+    for (listing, title) in [(ranged, "Ranged ZIP"), (saved, "Saved ZIP")] {
+        let file = &listing.files[0].file;
+        assert_eq!(file.archive_kind(), Some(ArchiveKind::Zip));
+        assert_eq!(file.name, file_name);
+        assert_eq!(file.size, size as u64);
+        if matches!(listing.origin, RemoteOrigin::Direct { .. }) {
+            e.origin.update("archive", |spec| spec.range_support = true);
+        } else {
+            // The on-disk ZIP must be usable when the URL is gone.
+            e.origin.state.files.lock().unwrap().clear();
+        }
+        let job = LocalJob {
+            title: title.into(),
+            files: vec![LocalFile {
+                path: Default::default(),
+                name: file_name.into(),
+                folder: vec![],
+                remote: Some(file.clone()),
+                media_info: None,
+            }],
+            account: None,
+            metadata: None,
+            fresh: None,
+            remote: Some(listing.origin),
+        };
+        let job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+        let result = e
+            .ctx
+            .run_local(&job, &TransferControl::new(), None, 3)
+            .await
+            .unwrap();
+        let nzb = Nzb::parse(result.nzb_xml.as_bytes()).unwrap();
+        let nntp = e.ctx.nntp_config(e.ctx.profile().unwrap()).unwrap();
+        let uploaded = reborn_transfer::verify::download_file(&nntp, &nzb.files[0], None)
+            .await
+            .unwrap();
+        assert_eq!(uploaded.sha256, synthetic::sha256_hex(27, size as u64));
+    }
+}
+
+#[tokio::test]
+async fn remote_direct_download_reports_progress_and_cleans_up_on_cancel() {
+    use reborn_worker::local_remote::DirectDownloadControl;
+    use tokio_util::sync::CancellationToken;
+
+    let e = env(Default::default()).await;
+    let total = 3_000_000;
+    let mut spec = FileSpec::new(total, 29);
+    spec.range_support = false;
+    spec.throttle_bps = 320_000;
+    let link = e.origin.add("Travel.zip", spec);
+    let token = CancellationToken::new();
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let control = DirectDownloadControl::new(token.clone(), {
+        let reports = Arc::clone(&reports);
+        move |progress| {
+            reports.lock().unwrap().push(progress);
+            if progress.downloaded_bytes > 0 {
+                token.cancel();
+            }
+        }
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        e.ctx
+            .list_remote_direct_controlled(&link, None, true, &control),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(result.to_string(), "download_cancelled");
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports[0].downloaded_bytes, 0);
+    let progress = reports.last().unwrap();
+    assert_eq!(progress.total_bytes, total);
+    assert!((1..total).contains(&progress.downloaded_bytes));
+    assert!(progress.bytes_per_second > 0);
+    let cache = e.ctx.paths.data_dir.join("direct-downloads");
+    assert!(std::fs::read_dir(cache).unwrap().next().is_none());
+    assert_eq!(e.nntp.article_count(), 0);
+}
+
+#[tokio::test]
+async fn remote_direct_full_download_cleans_up_an_interrupted_archive() {
+    let e = env(Default::default()).await;
+    let mut spec = FileSpec::new(300_000, 28);
+    spec.range_support = false;
+    spec.throttle_bps = 2_000_000;
+    spec.fail_after_bytes = Some(64 * 1024);
+    spec.failures_remaining = 100;
+    let link = e.origin.add("Travel.part1.rar", spec);
+
+    assert!(
+        e.ctx
+            .list_remote_direct_with_fallback(&link, None, true)
+            .await
+            .is_err()
+    );
+    let cache = e.ctx.paths.data_dir.join("direct-downloads");
+    assert!(std::fs::read_dir(cache).unwrap().next().is_none());
+    assert_eq!(e.nntp.article_count(), 0);
+}
+
 /// «Subir» from an NZB: its articles are downloaded from the Usenet account
 /// and posted again with new names; nothing touches the disk.
 #[tokio::test]

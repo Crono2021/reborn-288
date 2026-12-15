@@ -166,6 +166,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&state))
+        .manage(upload::DirectDownload::default())
         .manage(media_renamer::commands::RenamerState::new(
             state.secrets(),
             state.data_dir().join("renamer-history.jsonl"),
@@ -271,6 +272,7 @@ pub fn run() {
             upload::up_dismiss,
             upload::up_fresh,
             upload::up_add_link,
+            upload::up_cancel_direct_download,
             upload::up_add_nzb,
             upload::up_add_archives,
             upload::up_nzb,

@@ -4,14 +4,14 @@
 // names, sanitized containers, PAR2); the private manifest stays in the
 // output folder. The NZB stays in memory and can be copied if not delivered.
 // When joined, supported metadata is shared after duplicate checking.
-// Items may also come from an AllDebrid link or an NZB: their files are
+// Items may also come from a direct link, AllDebrid or an NZB. Their files are
 // streamed to Usenet while uploading, never downloaded to disk.
 import { AlertTriangle, Archive, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, Hand, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Button, Notice, Section } from "../components/ui";
+import { Button, Notice, ProgressBar, Section } from "../components/ui";
 import type { FixTarget } from "../lib/errors";
-import { answersRequest, formatBytes, formatSpeed, ipc, onFileDrop, pickPaths, requests, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type ArchiveKind, type RemoteAddReport, type RemoteOrigin, type RenameItem, type RenamerState, type RequestItem, type ScanMode, type UsenetProfile } from "../lib/ipc";
+import { answersRequest, formatBytes, formatSpeed, ipc, onFileDrop, pickPaths, requests, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type ArchiveKind, type DirectDownloadProgress, type RemoteAddReport, type RemoteOrigin, type RenameItem, type RenamerState, type RequestItem, type ScanMode, type UsenetProfile } from "../lib/ipc";
 import { cx, errorText, ItemSheet, matchLine, StatusBadge, techLine, useProblem } from "./MediaRenamer";
 
 const ACCOUNT_KEY = "reborn.upload.account";
@@ -32,7 +32,7 @@ const uploadTone: Record<LocalUploadState, string> = {
 
 const isNzb = (p: string) => /\.nzb$/i.test(p);
 
-/** Where an item or upload is streamed from (AllDebrid or NZB). Archives on
+/** Where an item or upload is streamed from. Archives on
  * this computer show only their {@link ArchiveBadge}. */
 function OriginBadge({ origin }: { origin: RemoteOrigin }) {
   const { t } = useTranslation();
@@ -61,6 +61,12 @@ interface Locked {
   label: string;
   count: number;
   retry: (password: string) => Promise<RemoteAddReport>;
+  autoUpload?: DownloadUpload;
+}
+
+interface DownloadUpload {
+  account: string | null;
+  path?: string;
 }
 
 /** Accounts, coordinator and metadata keys live in the global settings. */
@@ -78,9 +84,14 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   const [accounts, setAccounts] = useState<UsenetProfile[]>([]);
   // "" = every upload account (like Collaborate)
   const [account, setAccount] = useState<string>(() => localStorage.getItem(ACCOUNT_KEY) ?? "");
-  // AllDebrid link being typed (the field shows while `linkOpen`)
+  // Links being typed (the field shows while `linkOpen`)
   const [linkOpen, setLinkOpen] = useState(false);
   const [link, setLink] = useState("");
+  const [directDownload, setDirectDownload] = useState<{ links: string; mode: ScanMode } | null>(null);
+  const [activeDownload, setActiveDownload] = useState<{ id: string; progress?: DirectDownloadProgress; cancelling?: boolean } | null>(null);
+  const hasAllDebrid = ov.alldebrid_configured ?? ov.upload_from_link ?? false;
+  const [preferDirect, setPreferDirect] = useState(false);
+  const directLink = !hasAllDebrid || preferDirect;
   // encrypted archives waiting for their password
   const [locked, setLocked] = useState<Locked | null>(null);
   const [password, setPassword] = useState("");
@@ -198,31 +209,84 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   async function addRemote(
     label: string,
     f: () => Promise<RemoteAddReport>,
-    opts: { quiet?: boolean; retry?: (password: string) => Promise<RemoteAddReport> } = {},
+    opts: { quiet?: boolean; retry?: (password: string) => Promise<RemoteAddReport>; onDirectRanges?: () => void; mode?: ScanMode; busyLabel?: string; autoUpload?: DownloadUpload } = {},
   ): Promise<boolean> {
-    setBusy(label);
+    setBusy(opts.busyLabel ?? label);
     if (!opts.quiet) setMessage(null);
     try {
       const r = await f();
+      let retryFn = opts.retry;
+      if (r.downloaded_path) {
+        const downloadedPath = r.downloaded_path;
+        retryFn = (pw) => uploads.addArchives([downloadedPath], opts.mode ?? mode, pw);
+      }
       setSt(r.state);
       const lockedCount = r.locked ?? 0;
-      setLocked(lockedCount && opts.retry ? { label, count: lockedCount, retry: opts.retry } : null);
+      const savedPath = r.downloaded_path ?? opts.autoUpload?.path;
+      const retryUpload = opts.autoUpload && savedPath ? { account: opts.autoUpload.account, path: savedPath } : undefined;
+      setLocked(lockedCount && retryFn ? { label, count: lockedCount, retry: retryFn, autoUpload: retryUpload } : null);
       const skipped = r.skipped ?? [];
-      if (opts.quiet && !r.added && !r.archives && !lockedCount && !skipped.length) return false;
+      const incomplete = r.incomplete ?? [];
+      let hasWarnings = !!(r.archives || lockedCount || skipped.length || incomplete.length);
+      if (opts.quiet && !r.added && !hasWarnings) return false;
       const text = [r.added ? t("upload.remote.added", { n: r.added }) : t("upload.remote.nothing")];
       if (r.archives) text.push(t("upload.remote.archives", { n: r.archives }));
-      if (lockedCount) text.push(t(opts.retry ? "upload.remote.lockedAsk" : "upload.remote.locked", { n: lockedCount }));
+      if (lockedCount) text.push(t(retryFn ? "upload.remote.lockedAsk" : "upload.remote.locked", { n: lockedCount }));
       if (skipped.length) text.push(t("upload.remote.skipped", { n: skipped.length, names: skipped.join(", ") }));
-      setMessage({ tone: !r.added ? "bad" : r.archives || lockedCount || skipped.length ? "info" : "good", text: text.join(" ") });
-      const ids = r.state.items.filter((i) => !i.chosen).map((i) => i.id);
-      if (r.added && ids.length && (r.state.keys.tmdb || r.state.keys.tvdb)) {
+      if (incomplete.length) text.push(t(label === "link" ? "upload.remote.incompleteLink" : "upload.remote.incomplete", { names: incomplete.join(", ") }));
+      if (savedPath) text.push(t("upload.remote.savedLocation", { path: savedPath }));
+      setMessage({ tone: !r.added ? "bad" : hasWarnings ? "info" : "good", text: text.join(" ") });
+      const autoIds = new Set(opts.autoUpload?.path ? r.added_ids : r.downloaded_ids);
+      let state = r.state;
+      const identifyIds = state.items.filter((i) => !i.chosen && (!opts.autoUpload || autoIds.has(i.id))).map((i) => i.id);
+      if (r.added && identifyIds.length && (state.keys.tmdb || state.keys.tvdb)) {
         setBusy("identify");
-        setSt(await api.identify(ids));
+        try {
+          state = await api.identify(identifyIds);
+          setSt(state);
+        } catch (e) {
+          if (!opts.autoUpload) throw e;
+          text.push(problem(errorText(e)) ?? errorText(e));
+          hasWarnings = true;
+        }
       }
-      return r.added > 0;
+
+      if (opts.autoUpload && autoIds.size) {
+        const ready = state.items.filter((item) => autoIds.has(item.id) && item.status === "ready");
+        const pending = autoIds.size - ready.length;
+        if (pending) {
+          text.push(t("upload.remote.autoPending", { count: pending }));
+          hasWarnings = true;
+        }
+        if (ready.length) {
+          setBusy("upload");
+          try {
+            const queued = await queueUpload(ready.map((item) => item.id), ready, opts.autoUpload.account);
+            setSt(queued.state);
+            if (queued.started.length) text.push(t("upload.remote.autoQueued", { count: queued.started.length }));
+            if (queued.failed.length) {
+              text.push(t("upload.remote.autoFailed", { count: queued.failed.length }), ...uploadProblems(queued.failed));
+              hasWarnings = true;
+            }
+          } catch (e) {
+            text.push(t("upload.remote.autoFailed", { count: ready.length }), problem(errorText(e)) ?? errorText(e));
+            hasWarnings = true;
+          }
+        }
+        setMessage({ tone: hasWarnings ? "info" : "good", text: text.join(" ") });
+      }
+      return r.added > 0 && !incomplete.length;
     } catch (e) {
       // an unknown error (AllDebrid, Usenet) is shown as it came
       const raw = errorText(e);
+      if (raw === "download_cancelled") {
+        setMessage({ tone: "info", text: t("upload.remote.downloadCancelled") });
+        return false;
+      }
+      if (raw === "direct_ranges_required" && opts.onDirectRanges) {
+        opts.onDirectRanges();
+        return false;
+      }
       const known = problem(raw);
       setMessage({ tone: "bad", text: !known || known === t("renamer.problem.generic") ? `${t("renamer.problem.generic")} ${raw}` : known });
       return false;
@@ -233,18 +297,64 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
 
   async function submitLink() {
     const value = link.trim();
-    if (!value) return;
-    if (await addRemote("link", () => uploads.addLink(value, mode), { retry: (pw) => uploads.addLink(value, mode, pw) })) {
+    if (busy || directDownload || !value) return;
+    const addLink = (pw?: string) => uploads.addLink(value, mode, pw, directLink);
+    if (await addRemote("link", addLink, {
+      retry: addLink,
+      onDirectRanges: directLink ? () => setDirectDownload({ links: value, mode }) : undefined,
+    })) {
       setLink("");
       setLinkOpen(false);
     }
   }
 
+  async function allowFullDirectDownload(auto: boolean) {
+    if (!directDownload || busy || (auto && !ov.destination_configured)) return;
+    const submitted = directDownload;
+    const id = crypto.randomUUID();
+    setDirectDownload(null);
+    setActiveDownload({ id });
+    const ok = await addRemote("link", async () => {
+      try {
+        return await uploads.addLink(submitted.links, submitted.mode, undefined, true, true, {
+          id,
+          onProgress: (progress) => setActiveDownload((active) => active?.id === id ? { ...active, progress } : active),
+        });
+      } finally {
+        setActiveDownload((active) => active?.id === id ? null : active);
+      }
+    }, {
+      retry: (pw) => uploads.addLink(submitted.links, submitted.mode, pw, true),
+      mode: submitted.mode,
+      busyLabel: "downloading",
+      autoUpload: auto ? { account: chosen || null } : undefined,
+    });
+    if (ok) {
+      setLink("");
+      setLinkOpen(false);
+    }
+  }
+
+  async function cancelDownload() {
+    if (!activeDownload || activeDownload.cancelling) return;
+    const { id } = activeDownload;
+    setActiveDownload((active) => active?.id === id ? { ...active, cancelling: true } : active);
+    try {
+      const accepted = await uploads.cancelDownload(id);
+      if (!accepted) {
+        setActiveDownload((active) => active?.id === id ? { ...active, cancelling: false } : active);
+      }
+    } catch (e) {
+      setActiveDownload((active) => active?.id === id ? { ...active, cancelling: false } : active);
+      setMessage({ tone: "bad", text: problem(errorText(e)) ?? errorText(e) });
+    }
+  }
+
   async function unlock() {
-    if (!locked || !password) return;
-    const { label, retry } = locked;
+    if (busy || !locked || !password) return;
+    const { label, retry, autoUpload } = locked;
     setPassword("");
-    if ((await addRemote(label, () => retry(password), { retry })) && label === "link") {
+    if ((await addRemote(label, () => retry(password), { retry, autoUpload })) && label === "link") {
       setLink("");
       setLinkOpen(false);
     }
@@ -255,22 +365,30 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
     if (paths?.length) await addRemote("nzb", () => uploads.addNzb(paths, mode));
   }
 
+  async function queueUpload(ids: number[], candidates: RenameItem[], account: string | null) {
+    // requests these uploads answer, taken («En curso») once they are queued
+    const selected = new Set(ids);
+    const answered = new Map(candidates.filter((item) => selected.has(item.id)).map((item) => [item.id, requestsFor(item)]));
+    const r = await uploads.start(ids, account);
+    const take = new Set(r.started.flatMap((id) => answered.get(id) ?? []).filter((q) => q.status !== "in_progress").map((q) => q.id));
+    await Promise.all([...take].map((id) => requests.setStatus(id, "in_progress").catch(() => {})));
+    await refreshList();
+    return r;
+  }
+
+  const uploadProblems = (failed: [number, string][]) =>
+    [...new Set(failed.map(([, code]) => problem(code) ?? code))];
+
   async function doUpload(ids: number[]) {
     setConfirm(null);
-    // requests these uploads answer, taken («En curso») once they are queued
-    const answered = new Map(ids.map((id) => [id, items.find((i) => i.id === id)]).map(([id, it]) => [id as number, it ? requestsFor(it as RenameItem) : []]));
     await run("upload", async () => {
-      const r = await uploads.start(ids, chosen || null);
-      const take = new Set(r.started.flatMap((id) => answered.get(id) ?? []).filter((q) => q.status !== "in_progress").map((q) => q.id));
-      await Promise.all([...take].map((id) => requests.setStatus(id, "in_progress").catch(() => {})));
-      const failed = r.failed.map(([, code]) => problem(code) ?? code);
+      const r = await queueUpload(ids, items, chosen || null);
       setMessage(
-        failed.length
-          ? { tone: "bad", text: `${t("upload.started", { n: r.started.length })} ${t("upload.notStarted", { n: failed.length })}: ${[...new Set(failed)].join(" · ")}` }
+        r.failed.length
+          ? { tone: "bad", text: `${t("upload.started", { n: r.started.length })} ${t("upload.notStarted", { n: r.failed.length })}: ${uploadProblems(r.failed).join(" · ")}` }
           : { tone: "good", text: t("upload.started", { n: r.started.length }) },
       );
       setSelected(new Set());
-      await refreshList();
       return r.state;
     });
   }
@@ -327,6 +445,25 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
       )}
       {message && <Notice tone={message.tone}>{message.text}</Notice>}
 
+      {activeDownload && (
+        <DownloadProgress
+          progress={activeDownload.progress}
+          cancelling={activeDownload.cancelling}
+          onCancel={() => void cancelDownload()}
+        />
+      )}
+
+      {directDownload && (
+        <Notice tone="warn">
+          <p role="alert">{t("upload.remote.downloadPrompt")}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => setDirectDownload(null)}>{t("common.cancel")}</Button>
+            <Button variant="secondary" className="h-8 px-3 text-xs" disabled={!!busy} onClick={() => void allowFullDirectDownload(false)}>{t("upload.remote.downloadConfirm")}</Button>
+            <Button className="h-8 px-3 text-xs" disabled={!!busy || noAccount} onClick={() => void allowFullDirectDownload(true)}>{t("upload.remote.downloadAndUpload")}</Button>
+          </div>
+        </Notice>
+      )}
+
       <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-card p-3 shadow-card">
         <Button variant="secondary" icon={<FilePlus2 size={16} />} loading={busy === "scan"} disabled={!!busy} onClick={() => add(false)}>
           {t("renamer.addFiles")}
@@ -334,11 +471,12 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         <Button variant="secondary" icon={<FolderPlus size={16} />} disabled={!!busy} onClick={() => add(true)}>
           {t("renamer.addFolder")}
         </Button>
-        {ov.upload_from_link && (
-          <Button variant="secondary" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy} aria-expanded={linkOpen} onClick={() => setLinkOpen((o) => !o)}>
-            {t("upload.remote.addLink")}
-          </Button>
-        )}
+        <Button variant="secondary" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy} aria-expanded={linkOpen} onClick={() => {
+          setLinkOpen(!linkOpen);
+          setDirectDownload(null);
+        }}>
+          {t("upload.remote.addLink")}
+        </Button>
         {ov.upload_from_nzb && (
           <Button variant="secondary" icon={<Newspaper size={16} />} loading={busy === "nzb"} disabled={!!busy} onClick={addNzbFiles}>
             {t("upload.remote.addNzb")}
@@ -376,7 +514,7 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         </div>
       </div>
 
-      {linkOpen && ov.upload_from_link && (
+      {linkOpen && (
         <form
           className="flex flex-wrap items-end gap-2 rounded-2xl border border-line bg-card p-3 shadow-card"
           onSubmit={(e) => {
@@ -384,22 +522,48 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
             void submitLink();
           }}
         >
+          {hasAllDebrid && (
+            <label className="flex flex-col gap-1 text-[13px] text-muted">
+              {t("upload.remote.linkSource")}
+              <select value={directLink ? "direct" : "alldebrid"} disabled={!!busy} onChange={(e) => {
+                setPreferDirect(e.target.value === "direct");
+                setDirectDownload(null);
+              }} className="h-10 rounded-xl border border-line bg-field px-2 text-sm text-ink focus:border-violet-500 focus:outline-none">
+                <option value="alldebrid">AllDebrid</option>
+                <option value="direct">{t("upload.remote.direct")}</option>
+              </select>
+            </label>
+          )}
           <label className="flex min-w-60 flex-1 flex-col gap-1 text-[13px] text-muted">
-            {t("upload.remote.linkLabel")}
-            <input
+            {t(directLink ? "upload.remote.directLabel" : "upload.remote.linkLabel")}
+            <textarea
               value={link}
-              onChange={(e) => setLink(e.target.value)}
-              placeholder={t("upload.remote.linkPlaceholder")}
+              onChange={(e) => {
+                setLink(e.target.value);
+                setDirectDownload(null);
+              }}
+              placeholder={t(directLink ? "upload.remote.directPlaceholder" : "upload.remote.linkPlaceholder")}
+              aria-describedby="upload-link-help"
               autoFocus
               spellCheck={false}
-              className="h-10 rounded-xl border border-line bg-field px-3 text-sm text-ink focus:border-violet-500 focus:outline-none"
+              rows={3}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
+              className="min-h-20 resize-y rounded-xl border border-line bg-field px-3 py-2 text-sm text-ink focus:border-violet-500 focus:outline-none"
             />
           </label>
-          <Button type="submit" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy || !link.trim()}>
-            {busy === "link" ? t("upload.remote.reading") : t("upload.remote.linkAdd")}
+          <Button type="submit" icon={<Link2 size={16} />} loading={busy === "link" || busy === "downloading"} disabled={!!busy || !!directDownload || !link.trim()}>
+            {busy === "downloading" ? t("upload.remote.downloading") : busy === "link" ? t("upload.remote.reading") : t("upload.remote.linkAdd")}
           </Button>
-          <Button type="button" variant="ghost" aria-label={t("common.cancel")} icon={<X size={16} />} disabled={busy === "link"} onClick={() => setLinkOpen(false)} />
-          <p className="w-full text-xs text-muted">{t("upload.remote.linkHint")}</p>
+          <Button type="button" variant="ghost" aria-label={t("common.cancel")} icon={<X size={16} />} disabled={!!busy} onClick={() => {
+            setLinkOpen(false);
+            setDirectDownload(null);
+          }} />
+          <p id="upload-link-help" className="w-full text-xs text-muted">{t(directLink ? "upload.remote.directHint" : "upload.remote.linkHint")}</p>
         </form>
       )}
 
@@ -550,6 +714,39 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         }}
       />
     </div>
+  );
+}
+
+function DownloadProgress({ progress, cancelling, onCancel }: {
+  progress?: DirectDownloadProgress;
+  cancelling?: boolean;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const fraction = progress?.total_bytes ? progress.downloaded_bytes / progress.total_bytes : undefined;
+  const percent = fraction === undefined ? undefined : Math.floor(fraction * 100);
+  const complete = percent === 100;
+  const title = t(cancelling ? "upload.remote.downloadCancelling" : complete ? "upload.remote.downloadChecking" : "upload.remote.downloading");
+  return (
+    <section className="space-y-2 rounded-xl border border-line bg-card p-3" aria-label={t("upload.remote.downloadProgress")}>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm font-medium" role="status">{title}</p>
+        <Button type="button" className="h-8 px-3 text-xs" variant="secondary" disabled={cancelling} onClick={onCancel}>
+          {t("upload.remote.downloadCancel")}
+        </Button>
+      </div>
+      <div role="progressbar" aria-label={t("upload.remote.downloadProgress")} aria-valuenow={percent}>
+        {fraction === undefined
+          ? <div className="h-2 animate-pulse rounded-full bg-violet-500/25 motion-reduce:animate-none" />
+          : <ProgressBar value={fraction} />}
+      </div>
+      {progress && (
+        <div className="flex flex-wrap justify-between gap-x-3 text-xs tabular-nums text-muted">
+          <span>{formatBytes(progress.downloaded_bytes)} / {formatBytes(progress.total_bytes)} · {percent}%</span>
+          {!complete && <span>{formatSpeed(progress.bytes_per_second)}</span>}
+        </div>
+      )}
+    </section>
   );
 }
 

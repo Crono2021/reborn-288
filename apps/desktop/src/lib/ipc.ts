@@ -1,5 +1,5 @@
 // Typed wrappers over the Tauri commands (see src-tauri/src/lib.rs).
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 declare global {
   interface Window { __TAURI_INTERNALS__?: unknown }
@@ -357,9 +357,9 @@ export interface FileMove {
 }
 /** Where a «Subir» item is streamed from (absent = files on this computer;
  * `disk` = read from inside archives on this computer). */
-export type RemoteOrigin = "alldebrid" | "nzb" | "disk";
+export type RemoteOrigin = "alldebrid" | "direct" | "nzb" | "disk";
 /** A file read from inside a `.rar` set (`rar`) or joined from `.001`… pieces (`split`). */
-export type ArchiveKind = "rar" | "split";
+export type ArchiveKind = "rar" | "split" | "zip";
 export interface RenameItem {
   id: number;
   kind: MediaKind;
@@ -479,12 +479,24 @@ export interface LocalUpload {
  * incomplete, unreadable) and encrypted ones whose password is missing or wrong. */
 export interface RemoteAddReport {
   added: number;
+  added_ids?: number[];
+  downloaded_ids?: number[];
   archives: number;
   locked?: number;
   /** Files left out because they are not video (a disc image…): names. */
   skipped?: string[];
+  /** Incomplete multi-volume sets, reported by archive name. */
+  incomplete?: string[];
+  /** Local copy created after explicitly allowing a full direct download. */
+  downloaded_path?: string;
   state: RenamerState;
 }
+export interface DirectDownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number;
+  bytes_per_second: number;
+}
+
 export const uploads = {
   start: (ids: number[], account: string | null) => call<{ started: number[]; failed: [number, string][]; state: RenamerState }>("up_start", { ids, account }),
   list: () => call<LocalUpload[]>("up_list"),
@@ -494,8 +506,13 @@ export const uploads = {
   /** Queues a finished upload again from scratch (new articles, no checkpoints); returns the new id. */
   fresh: (id: string) => call<string>("up_fresh", { id }),
   nzb: (id: string) => call<string | null>("up_nzb", { id }),
-  /** Adds the videos of an AllDebrid link (streamed, never downloaded to disk). */
-  addLink: (link: string, mode: ScanMode, password?: string) => call<RemoteAddReport>("up_add_link", { link, mode, password: password ?? null }),
+  /** Adds videos from AllDebrid or direct HTTPS files, with optional local download. */
+  addLink: (link: string, mode: ScanMode, password?: string, direct = false, allowDownload = false, download?: { id: string; onProgress: (progress: DirectDownloadProgress) => void }) =>
+    call<RemoteAddReport>("up_add_link", {
+      link, mode, password: password ?? null, direct, allowDownload,
+      download: download ? { id: download.id, progress: new Channel(download.onProgress) } : null,
+    }),
+  cancelDownload: (downloadId: string) => call<boolean>("up_cancel_direct_download", { downloadId }),
   /** Adds the videos of NZB files (downloaded from Usenet while uploading). */
   addNzb: (paths: string[], mode: ScanMode) => call<RemoteAddReport>("up_add_nzb", { paths, mode }),
   /** Adds the videos inside archives (.rar sets, .001 splits) under files or folders, read without extracting. */

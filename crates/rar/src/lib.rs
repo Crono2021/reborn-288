@@ -1,7 +1,7 @@
 //! Streaming reader for archives split in volumes, as found in NZBs, links
 //! and downloads: RAR 4/5 sets whose members are **stored** (not compressed),
-//! optionally encrypted with AES-256 (RAR 5, headers included), and plain
-//! `.001`, `.002`… splits.
+//! optionally encrypted with AES-256 (RAR 5, headers included), single ZIP
+//! archives with stored members, and plain `.001`, `.002`… splits.
 //!
 //! Volumes are [`ByteSource`]s, so the bytes never touch the disk: each
 //! member is exposed as another [`ByteSource`] that maps offsets to the
@@ -21,6 +21,7 @@ mod source;
 mod tests;
 #[cfg(any(test, feature = "test-writer"))]
 pub mod writer;
+mod zip;
 
 use bytes::Bytes;
 use reborn_providers::{ByteSource, SourceError};
@@ -177,6 +178,10 @@ impl Archive {
                     return Err(RarError::Unsupported("not a RAR volume".into()));
                 }
             }
+            SetKind::Zip => match volumes.as_slice() {
+                [volume] => zip::list(volume).await?,
+                _ => return Err(RarError::Unsupported("split ZIP archive".into())),
+            },
         };
         Ok(Self {
             kind,

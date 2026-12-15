@@ -384,6 +384,28 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > - **Sin validar con servicios reales**: enlace y magnet con AllDebrid real, NZB de un
 >   indexador real (nombres ofuscados, artículos que faltan en una cuenta y están en otra).
 
+> **«Subir» desde una URL directa (2026-12-15)** — **Implementado y simulado**. «Añadir enlace»
+> admite archivos accesibles por HTTPS sin cuenta de AllDebrid. Se leen el nombre y tamaño
+> anunciados por el servidor, y el motor de transferencia descarga y publica a la vez con
+> memoria acotada. Admite volúmenes RAR sin compresión y archivos partidos si el servidor
+> permite leer rangos. El cliente rechaza páginas HTML y aplica las comprobaciones de red
+> existentes, también al seguir redirecciones. Las URLs firmadas se guardan en el almacén
+> de secretos. Si no hay llavero, quedan disponibles durante la sesión.
+> Las pruebas usan orígenes HTTP y NNTP simulados con y sin rangos y verifican el SHA-256
+> del vídeo subido desde un enlace simple y desde un RAR por partes.
+> Si un servidor no admite rangos, la app pide confirmación antes de guardar en disco
+> los volúmenes del conjunto. Los archivos completos quedan en la carpeta que muestra
+> la app y se pueden reutilizar si el enlace caduca. El usuario elige si los añade
+> a «Subir» o si pone en cola los vídeos listos en cuanto acabe la descarga, con
+> la cuenta de subida seleccionada. Los que necesitan revisión quedan en la lista.
+> Durante la descarga completa se muestran los bytes guardados, el porcentaje y la
+> velocidad. Cancelar detiene la descarga y elimina la copia parcial. **Simulado**.
+> Los ZIP de un solo archivo, incluidos los ZIP64, se leen por rangos mediante su
+> directorio central. Los vídeos y subtítulos guardados sin compresión ni cifrado
+> se suben desde el ZIP. Si el servidor devuelve el archivo entero, se ofrecen las
+> mismas opciones de descarga y subida que para RAR. **Simulado** con un ZIP64
+> disperso de 66 GB y con ZIP servidos por HTTP de prueba con y sin rangos.
+
 > **«Subir» desde RAR en volúmenes y archivos partidos (2026-12-15)** — **Implementado y
 > simulado; sin validar con servicios reales**: los `.partNN.rar`, `.rar`+`.rNN` y `.001`…
 > de un NZB, de un enlace de AllDebrid o del disco (al añadir archivos o carpetas) se abren
@@ -397,6 +419,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   de verdad se listan como no legibles (un descompresor posible: el RAR 5 de `compcol`, MIT).
 > - Contraseña: la del `<meta type="password">` del NZB; para enlaces y archivos del disco la
 >   UI la pide («Abrir») y se guarda en el almacén de secretos (`archive.<id>.password`).
+> - «Añadir enlace» acepta todos los enlaces de un mismo conjunto, uno por línea. Si faltan
+>   volúmenes, el aviso identifica el conjunto y conserva los enlaces pegados. **Simulado**
+>   con varios enlaces de AllDebrid y una subida a NNTP de prueba. En 1fichier solo se
+>   comprobó el nombre y tamaño anunciados en la página pública del primer volumen.
 > - Trabajos: `RemoteFileRef.archive` (volúmenes + ruta dentro) y origen `RemoteOrigin::Disk`
 >   para los del disco; trabajos antiguos siguen cargando. `NzbByteSource` guarda los primeros
 >   64 KiB del primer artículo para no pedirlo dos veces; las cabeceras cuestan una lectura por

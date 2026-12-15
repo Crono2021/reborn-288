@@ -236,6 +236,43 @@ impl LocalService {
         ctx.list_remote_link(link, password).await.map_err(err)
     }
 
+    /// Videos and subtitles streamed directly from a download URL.
+    pub async fn list_remote_direct(
+        &self,
+        links: &str,
+        password: Option<&str>,
+    ) -> Res<RemoteListing> {
+        let ctx = self.ctx.read().await.clone();
+        ctx.list_remote_direct(links, password).await.map_err(err)
+    }
+
+    /// Direct links with optional full downloads of archive volumes approved
+    /// by the user. The returned folder contains the completed volumes.
+    pub async fn list_remote_direct_with_fallback(
+        &self,
+        links: &str,
+        password: Option<&str>,
+        allow_download: bool,
+    ) -> Res<(Vec<RemoteListing>, Option<std::path::PathBuf>)> {
+        let ctx = self.ctx.read().await.clone();
+        ctx.list_remote_direct_with_fallback(links, password, allow_download)
+            .await
+            .map_err(err)
+    }
+
+    pub async fn list_remote_direct_controlled(
+        &self,
+        links: &str,
+        password: Option<&str>,
+        allow_download: bool,
+        control: &crate::local_remote::DirectDownloadControl,
+    ) -> Res<(Vec<RemoteListing>, Option<std::path::PathBuf>)> {
+        let ctx = self.ctx.read().await.clone();
+        ctx.list_remote_direct_controlled(links, password, allow_download, control)
+            .await
+            .map_err(err)
+    }
+
     /// Videos and subtitles inside the archives (`.rar` sets, `.001`
     /// splits) under files or folders of this computer, for «Subir».
     pub async fn list_disk_archives(
