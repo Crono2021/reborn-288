@@ -1,40 +1,24 @@
-# Multi-arch (linux/amd64 + linux/arm64) Docker image of the headless worker (deploy/Dockerfile), published to
-# Docker Hub as `<DOCKERHUB_NAMESPACE>/reborn-worker`.
-#
-# Each architecture builds on its own native runner (no QEMU: Rust under
-# emulation is far too slow) and pushes by digest; a final job joins both
-# digests into one multi-arch tag.
-#
-# - Tag pushes (v1.2.3) publish `1.2.3`, `1.2` and `latest`.
-# - Manual runs (workflow_dispatch) build both architectures; they publish
-#   only with `push: true`, and then as `edge` plus `sha-<commit>`.
-#
-# Repository settings:
-#   vars.DOCKERHUB_NAMESPACE  — Docker Hub user or organisation
-#   secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN — access token with
-#                               Read & Write on that namespace
+# One-off publication of the stable Docker tags from the v0.1.33 commit.
 name: Docker image
 
 on:
   workflow_dispatch:
     inputs:
       push:
-        description: Publish to Docker Hub (edge + sha tags)
+        description: Publish v0.1.33 to Docker Hub
         type: boolean
         default: false
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-refs/tags/v0.1.33
   cancel-in-progress: false
 
 env:
   IMAGE: ${{ vars.DOCKERHUB_NAMESPACE }}/reborn-worker
-  PUSH: ${{ github.event_name == 'push' || inputs.push }}
+  PUSH: ${{ inputs.push }}
 
 jobs:
   build:
@@ -48,6 +32,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 62025c1296f96abdac0c80daf5ac7689db4570eb
+          persist-credentials: false
       - name: Check settings
         if: env.PUSH == 'true'
         shell: bash
@@ -102,7 +89,7 @@ jobs:
   publish:
     name: Multi-arch manifest
     needs: [build]
-    if: github.event_name == 'push' || inputs.push
+    if: inputs.push
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -121,11 +108,9 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
-            type=raw,value=edge,enable=${{ github.event_name == 'workflow_dispatch' }}
-            type=sha,prefix=sha-,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=0.1.33
+            type=raw,value=0.1
+            type=raw,value=latest
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         shell: bash
@@ -136,4 +121,4 @@ jobs:
             $(printf "${IMAGE}@sha256:%s " *)
       - name: Inspect
         shell: bash
-        run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
+        run: docker buildx imagetools inspect "${IMAGE}:0.1.33"
