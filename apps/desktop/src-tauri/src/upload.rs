@@ -5,12 +5,18 @@
 //!
 //! The files are identified with the renamer commands on the `upload`
 //! scope; these commands start, list, cancel, dismiss and retrieve in-memory NZBs.
+//!
+//! Besides local files, an item may come from an AllDebrid link or an NZB
+//! (`up_add_link`, `up_add_nzb`): its files are streamed to Usenet like
+//! «Colaborar» jobs, never downloaded to disk.
 
 use crate::media_renamer::commands::{RenamerState, Snapshot};
-use crate::media_renamer::session::{Status, UploadPlan};
+use crate::media_renamer::session::{ScanMode, Status, UploadPlan};
+use reborn_worker::local_remote::RemoteListing;
 use reborn_worker::local_upload::{LocalFile, LocalJob, LocalUploadView};
 use reborn_worker::service::{LocalService, Res};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
 
@@ -28,20 +34,104 @@ pub struct StartReport {
 /// The job for one item: every file with its normalized name, in the
 /// item's folders, posted with `account` (`None` = every upload account).
 pub fn job_of(plan: UploadPlan, account: Option<String>) -> LocalJob {
+    let (origin, mut remote) = match plan.remote {
+        Some((origin, files)) => (Some(origin), files.into_iter().map(Some).collect()),
+        None => (None, Vec::new()),
+    };
+    remote.resize(plan.files.len(), None);
     LocalJob {
         title: plan.title,
         account,
         files: plan
             .files
             .into_iter()
-            .map(|(path, name)| LocalFile {
-                path,
+            .zip(remote)
+            .map(|((path, name), remote)| LocalFile {
+                // a remote file's stand-in path is never used
+                path: if remote.is_some() {
+                    PathBuf::new()
+                } else {
+                    path
+                },
                 name,
                 folder: plan.folder.clone(),
+                remote,
             })
             .collect(),
         metadata: Some(plan.metadata),
+        fresh: None,
+        remote: origin,
     }
+}
+
+#[derive(Serialize)]
+pub struct AddReport {
+    /// Items added to the list.
+    added: usize,
+    /// Compressed or split archives left out (`.rar`, `.001`…).
+    archives: usize,
+    state: Snapshot,
+}
+
+async fn add_listing(
+    st: &RenamerState,
+    listing: RemoteListing,
+    mode: ScanMode,
+) -> Res<(usize, usize)> {
+    let session = Arc::clone(st.session(SCOPE)?);
+    let archives = listing.archives;
+    let added = tauri::async_runtime::spawn_blocking(move || {
+        session.blocking_lock().add_remote(&listing, mode)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((added, archives))
+}
+
+/// Adds the videos of an AllDebrid link to the «Subir» list (their headers
+/// are read in streaming; nothing is downloaded to disk).
+#[tauri::command]
+pub async fn up_add_link(
+    app: State<'_, Arc<LocalService>>,
+    st: State<'_, RenamerState>,
+    link: String,
+    mode: ScanMode,
+) -> Res<AddReport> {
+    let listing = app.list_remote_link(link.trim()).await?;
+    let (added, archives) = add_listing(&st, listing, mode).await?;
+    Ok(AddReport {
+        added,
+        archives,
+        state: st.snapshot_of(SCOPE).await?,
+    })
+}
+
+/// Adds the videos of NZB files on this computer to the «Subir» list; they
+/// are downloaded from the Usenet download account while uploading.
+#[tauri::command]
+pub async fn up_add_nzb(
+    app: State<'_, Arc<LocalService>>,
+    st: State<'_, RenamerState>,
+    paths: Vec<String>,
+    mode: ScanMode,
+) -> Res<AddReport> {
+    let mut added = 0;
+    let mut archives = 0;
+    for p in paths {
+        let path = PathBuf::from(&p);
+        if !path.is_absolute() {
+            return Err("invalid_path".into());
+        }
+        let listing = app.list_remote_nzb(&path).await?;
+        let (a, r) = add_listing(&st, listing, mode).await?;
+        added += a;
+        archives += r;
+    }
+    Ok(AddReport {
+        added,
+        archives,
+        state: st.snapshot_of(SCOPE).await?,
+    })
 }
 
 /// Queues the upload of the ready items `ids` of the «Subir» list.
@@ -109,6 +199,13 @@ pub async fn up_cancel(app: State<'_, Arc<LocalService>>, id: String) -> Res<boo
 #[tauri::command]
 pub async fn up_dismiss(app: State<'_, Arc<LocalService>>, id: String) -> Res<bool> {
     Ok(app.local_upload_dismiss(&id))
+}
+
+/// Queues a finished upload again from scratch: new articles, without
+/// reusing the previous upload's checkpoints. Returns the new upload id.
+#[tauri::command]
+pub async fn up_fresh(app: State<'_, Arc<LocalService>>, id: String) -> Res<String> {
+    app.upload_local_fresh(&id).await
 }
 
 #[tauri::command]

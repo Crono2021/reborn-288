@@ -3,12 +3,14 @@
 
 use crate::config::write_private;
 use crate::coordinated::{CoordinatorClient, client_for};
+use crate::local_remote::{RemoteFileRef, RemoteOrigin, downloads_from_usenet, nzb_unchanged};
+use crate::nzb_source::NzbFetch;
 use crate::runner::{
     RunObserver, WorkerContext, WorkerError, compute_source_sample_hash, stable_id,
 };
 use reborn_protocol as proto;
 pub use reborn_protocol::{LocalMediaKind, LocalMediaMetadata};
-use reborn_providers::{LocalFileSource, local_file_validators};
+use reborn_providers::{ByteSource, LocalFileSource, local_file_validators};
 use reborn_transfer::engine::FileInput;
 use reborn_transfer::job::JobOutcome;
 use reborn_transfer::naming::{Manifest, sanitize_file_name};
@@ -36,6 +38,10 @@ pub struct LocalFile {
     /// Logical folders, e.g. `["Dark (2017)", "Temporada 2"]`.
     #[serde(default)]
     pub folder: Vec<String>,
+    /// For a job with a [`LocalJob::remote`] origin: which of its files this
+    /// is (`path` is then empty and unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteFileRef>,
 }
 
 /// What to upload: the files of one movie or episode.
@@ -50,6 +56,15 @@ pub struct LocalJob {
     pub account: Option<String>,
     #[serde(default)]
     pub metadata: Option<LocalMediaMetadata>,
+    /// Set by «Subir de nuevo desde cero»: a nonce that gives the job a new
+    /// id, so nothing is taken from the previous upload's checkpoints and
+    /// every article is posted again with new Message-IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<String>,
+    /// Streamed from an AllDebrid link or an NZB instead of local files
+    /// (never written to disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteOrigin>,
 }
 
 #[derive(Debug)]
@@ -88,18 +103,34 @@ impl LocalJob {
         if self.files.len() > 1000 {
             return Err(invalid("local upload with too many files"));
         }
+        if let Some(origin) = &self.remote {
+            nzb_unchanged(origin)?;
+        }
         let mut names = std::collections::HashSet::new();
         self.files
             .iter()
             .map(|f| {
-                if !f.path.is_absolute() {
-                    return Err(invalid("local upload path is not absolute"));
-                }
                 if !valid_component(&f.name) || !f.folder.iter().all(|c| valid_component(c)) {
                     return Err(invalid("invalid name in local upload"));
                 }
                 if !names.insert((f.folder.clone(), f.name.clone())) {
                     return Err(invalid("duplicate name in local upload"));
+                }
+                match (&self.remote, &f.remote) {
+                    (Some(_), Some(r)) if r.size == 0 => {
+                        return Err(invalid("empty file in local upload"));
+                    }
+                    (Some(_), Some(r)) => {
+                        return Ok(Checked {
+                            size: r.size,
+                            mtime: None,
+                        });
+                    }
+                    (None, None) => {}
+                    _ => return Err(invalid("invalid remote file in local upload")),
+                }
+                if !f.path.is_absolute() {
+                    return Err(invalid("local upload path is not absolute"));
                 }
                 let (size, mtime) = local_file_validators(&f.path)?;
                 if size == 0 {
@@ -118,7 +149,20 @@ impl LocalJob {
         if let Some(a) = &self.account {
             parts.push(format!("account:{a}"));
         }
+        if let Some(nonce) = &self.fresh {
+            parts.push(format!("fresh:{nonce}"));
+        }
+        if let Some(origin) = &self.remote {
+            parts.push(format!("remote:{}", origin.key()));
+        }
         for (f, c) in self.files.iter().zip(checked) {
+            if let Some(r) = &f.remote {
+                parts.push(format!("remote-file:{}", r.index));
+                parts.push(r.name.clone());
+                parts.push(r.source_file_id.clone().unwrap_or_default());
+                parts.push(c.size.to_string());
+                continue;
+            }
             parts.push(f.path.to_string_lossy().into_owned());
             parts.push(c.size.to_string());
             parts.push(c.mtime.map(|m| m.to_string()).unwrap_or_default());
@@ -196,8 +240,28 @@ impl WorkerContext {
         if let Some(o) = &observer {
             o.queued.store(false, Ordering::Relaxed);
         }
-        let plan = self.plan_accounts_only(false, job.account.as_deref())?;
+        let from_usenet = downloads_from_usenet(job.remote.as_ref());
+        let plan = self.plan_accounts_only(from_usenet, job.account.as_deref())?;
         let engine = self.engine(&plan, true, false)?;
+        // A remote origin is opened once (AllDebrid links are unlocked again
+        // on every attempt); its bytes are streamed, never written to disk.
+        let remote = match &job.remote {
+            Some(origin) => {
+                if from_usenet {
+                    // Idle upload sockets of a shared account first, so it
+                    // never goes over its connection limit.
+                    self.nntp_pool.close_all().await;
+                }
+                let wanted: Vec<&RemoteFileRef> =
+                    job.files.iter().filter_map(|f| f.remote.as_ref()).collect();
+                let fetch = plan.fetch.clone().unwrap_or(NzbFetch::SEQUENTIAL);
+                Some(tokio::select! {
+                    r = self.prepare_remote(origin, &wanted, fetch, max_attempts) => r?,
+                    _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+                })
+            }
+            None => None,
+        };
 
         let accounted = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
         let started = std::time::Instant::now();
@@ -210,12 +274,13 @@ impl WorkerContext {
         let result = async {
             let mut attempt = 0;
             loop {
-                let inputs: Vec<FileInput> = job
-                    .files
-                    .iter()
-                    .zip(&checked)
-                    .enumerate()
-                    .map(|(i, (f, c))| FileInput {
+                let mut inputs: Vec<FileInput> = Vec::with_capacity(count);
+                for (i, (f, c)) in job.files.iter().zip(&checked).enumerate() {
+                    let source: Arc<dyn ByteSource> = match &remote {
+                        Some(r) => self.with_retries(max_attempts, || r.open(i)).await?,
+                        None => Arc::new(LocalFileSource::new(&f.path)),
+                    };
+                    inputs.push(FileInput {
                         file_id: stable_id(&[
                             "file",
                             &job_id,
@@ -229,9 +294,9 @@ impl WorkerContext {
                         original_name: f.name.clone(),
                         path: f.folder.clone(),
                         size: c.size,
-                        source: Arc::new(LocalFileSource::new(&f.path)),
-                    })
-                    .collect();
+                        source,
+                    });
+                }
                 match reborn_transfer::job::transfer_job_with_observer(
                     &engine, &job_id, inputs, control, &progress, None,
                 )
@@ -372,6 +437,9 @@ pub struct LocalUploadView {
     /// Paused from «Subir» (its own pause, separate from «Colaborar»'s).
     #[serde(default)]
     pub paused: bool,
+    /// `alldebrid` or `nzb` for a remote origin; `None` for local files.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 struct QueuedResult {
@@ -398,6 +466,7 @@ enum DuplicateCheck {
 }
 
 async fn check_local_duplicate(
+    ctx: &WorkerContext,
     client: &CoordinatorClient,
     job: &LocalJob,
     checked: &[Checked],
@@ -423,9 +492,29 @@ async fn check_local_duplicate(
         _ => return DuplicateCheck::Failed,
     }
 
-    for (file, query) in job.files.iter().zip(&mut request.files) {
-        let source = LocalFileSource::new(&file.path);
-        query.sample_hash = compute_source_sample_hash(&source, query.size, control).await;
+    let remote = match &job.remote {
+        Some(origin) => {
+            let wanted: Vec<&RemoteFileRef> =
+                job.files.iter().filter_map(|f| f.remote.as_ref()).collect();
+            match ctx
+                .prepare_remote(origin, &wanted, NzbFetch::SEQUENTIAL, 2)
+                .await
+            {
+                Ok(sources) => Some(sources),
+                Err(_) => return DuplicateCheck::Failed,
+            }
+        }
+        None => None,
+    };
+    for (i, (file, query)) in job.files.iter().zip(&mut request.files).enumerate() {
+        let source: Arc<dyn ByteSource> = match &remote {
+            Some(sources) => match sources.open(i).await {
+                Ok(source) => source,
+                Err(_) => return DuplicateCheck::Failed,
+            },
+            None => Arc::new(LocalFileSource::new(&file.path)),
+        };
+        query.sample_hash = compute_source_sample_hash(source.as_ref(), query.size, control).await;
         if query.sample_hash.is_none() {
             return DuplicateCheck::Failed;
         }
@@ -522,14 +611,17 @@ async fn run_queued(
     };
     let client = share_allowed.then(|| client_for(ctx)).transpose();
     if let Ok(Some(client)) = &client {
-        let already_posted = manifest_paths(&ctx.output_dir(), &job.title, expected_id)
-            .iter()
-            .any(|path| owned_manifest(path, expected_id).is_some());
+        // A fresh re-upload was asked for explicitly: republish even if the
+        // catalog already has a copy.
+        let already_posted = job.fresh.is_some()
+            || manifest_paths(&ctx.output_dir(), &job.title, expected_id)
+                .iter()
+                .any(|path| owned_manifest(path, expected_id).is_some());
         if !already_posted {
             let check = tokio::select! {
                 biased;
                 _ = control.token().cancelled() => return completion,
-                check = check_local_duplicate(client, job, &checked, control) => check,
+                check = check_local_duplicate(ctx, client, job, &checked, control) => check,
             };
             match check {
                 DuplicateCheck::Unique => {}
@@ -826,6 +918,7 @@ impl LocalUploads {
                 created_at: jiff::Timestamp::now().as_second(),
                 finished_at: None,
                 paused: false,
+                origin: job.remote.as_ref().map(|o| o.kind().to_string()),
             },
             observer,
             control,
@@ -845,6 +938,36 @@ impl LocalUploads {
         drop(entries);
         self.spawn_job(ctx, id.clone());
         Ok(id)
+    }
+
+    /// The job of the finished upload `id`, ready to be queued again from
+    /// scratch: it gets a new id, so the previous checkpoints (kept for up to
+    /// 72 h) are not reused and every article is posted again. The previous
+    /// entry stays in the list.
+    pub fn fresh_job(&self, id: &str) -> Result<LocalJob, WorkerError> {
+        let entries = self.entries.lock().unwrap();
+        let e = entries
+            .iter()
+            .find(|e| e.view.id == id)
+            .ok_or_else(|| invalid("not_in_list"))?;
+        let busy = |job: &LocalJob| {
+            entries.iter().any(|o| {
+                (o.active() || o.task_running)
+                    && o.job.remote == job.remote
+                    && o.job
+                        .files
+                        .iter()
+                        .map(|f| (&f.path, &f.remote))
+                        .eq(job.files.iter().map(|f| (&f.path, &f.remote)))
+            })
+        };
+        if e.active() || e.task_running || busy(&e.job) {
+            return Err(invalid("already_uploading"));
+        }
+        let mut job = e.job.clone();
+        let now = jiff::Timestamp::now().as_nanosecond().to_string();
+        job.fresh = Some(stable_id(&["fresh", id, &now]));
+        Ok(job)
     }
 
     fn finish(&self, id: &str, observer: &RunObserver, queued: QueuedResult) {
@@ -1092,6 +1215,67 @@ mod tests {
     }
 
     #[test]
+    fn jobs_saved_before_remote_origins_still_load() {
+        let saved = r#"{"title":"Old","files":[{"path":"/x/a.mkv","name":"a.mkv","folder":[]}],"account":null,"metadata":null}"#;
+        let job: LocalJob = serde_json::from_str(saved).unwrap();
+        assert!(job.remote.is_none() && job.files[0].remote.is_none());
+        // and a local job is saved without the new fields
+        let again = serde_json::to_string(&job).unwrap();
+        assert!(!again.contains("remote"));
+    }
+
+    #[test]
+    fn remote_jobs_take_sizes_from_the_listing_and_need_every_file_remote() {
+        use crate::local_remote::{RemoteFileRef, RemoteOrigin};
+        let file = |name: &str, size| LocalFile {
+            path: PathBuf::new(),
+            name: name.into(),
+            folder: vec![],
+            remote: Some(RemoteFileRef {
+                index: 0,
+                name: "orig.mkv".into(),
+                path: vec![],
+                size,
+                source_file_id: None,
+            }),
+        };
+        let job = LocalJob {
+            title: "Movie".into(),
+            files: vec![file("Movie.mkv", 42)],
+            account: None,
+            metadata: None,
+            fresh: None,
+            remote: Some(RemoteOrigin::AllDebrid {
+                link: "https://hoster.example/a".into(),
+            }),
+        };
+        let id = job.job_id().unwrap();
+        // another link is another job
+        let mut other = job.clone();
+        other.remote = Some(RemoteOrigin::AllDebrid {
+            link: "https://hoster.example/b".into(),
+        });
+        assert_ne!(other.job_id().unwrap(), id);
+        // empty, or a remote file in a local job, is refused
+        assert!(
+            LocalJob {
+                files: vec![file("Movie.mkv", 0)],
+                ..job.clone()
+            }
+            .job_id()
+            .is_err()
+        );
+        assert!(
+            LocalJob {
+                remote: None,
+                ..job.clone()
+            }
+            .job_id()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn checks_names_and_paths() {
         let dir = tempfile::tempdir().unwrap();
         let a = file(dir.path(), "a.mkv", b"abc");
@@ -1101,9 +1285,12 @@ mod tests {
                 path: a.clone(),
                 name: "Dark (2017) S02E08.mkv".into(),
                 folder: vec!["Dark (2017)".into(), "Temporada 2".into()],
+                remote: None,
             }],
             account: None,
             metadata: None,
+            fresh: None,
+            remote: None,
         };
         let id = ok.job_id().unwrap();
         assert_eq!(id, ok.job_id().unwrap(), "stable");
@@ -1111,6 +1298,11 @@ mod tests {
         let mut other = ok.clone();
         other.account = Some("main".into());
         assert_ne!(other.job_id().unwrap(), id);
+        // a fresh re-upload is another job too (no checkpoint reuse)
+        let mut fresh = ok.clone();
+        fresh.fresh = Some("nonce".into());
+        assert_ne!(fresh.job_id().unwrap(), id);
+        assert_eq!(fresh.job_id().unwrap(), fresh.job_id().unwrap(), "stable");
         let bad = |f: fn(&mut LocalJob)| {
             let mut j = ok.clone();
             f(&mut j);
@@ -1167,9 +1359,12 @@ mod persistence_tests {
                 path: path.into(),
                 name: "sample.mkv".into(),
                 folder: vec![],
+                remote: None,
             }],
             account: None,
             metadata: None,
+            fresh: None,
+            remote: None,
         }
     }
 
@@ -1198,6 +1393,7 @@ mod persistence_tests {
             error: None,
             warnings: vec![],
             paused: false,
+            origin: None,
             created_at: 1,
             finished_at: None,
         }

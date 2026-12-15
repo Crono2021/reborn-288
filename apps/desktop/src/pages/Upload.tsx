@@ -4,12 +4,14 @@
 // names, sanitized containers, PAR2); the private manifest stays in the
 // output folder. The NZB stays in memory and can be copied if not delivered.
 // When joined, supported metadata is shared after duplicate checking.
-import { AlertTriangle, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, KeyRound, Pause, Play, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
+// Items may also come from an AllDebrid link or an NZB: their files are
+// streamed to Usenet while uploading, never downloaded to disk.
+import { AlertTriangle, ArrowRight, CheckCircle2, Clapperboard, Copy, FilePlus2, FolderPlus, KeyRound, Link2, Newspaper, Pause, Play, RotateCcw, Server, Sparkles, Trash2, Tv, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Notice, Section } from "../components/ui";
 import type { FixTarget } from "../lib/errors";
-import { formatBytes, ipc, onFileDrop, pickPaths, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type RenamerState, type ScanMode, type UsenetProfile } from "../lib/ipc";
+import { formatBytes, ipc, onFileDrop, pickPaths, roleUploads, uploadRenamer as api, uploads, type LocalUpload, type LocalUploadState, type Overview, type RemoteAddReport, type RemoteOrigin, type RenamerState, type ScanMode, type UsenetProfile } from "../lib/ipc";
 import { cx, errorText, ItemSheet, matchLine, StatusBadge, techLine, useProblem } from "./MediaRenamer";
 
 const ACCOUNT_KEY = "reborn.upload.account";
@@ -28,6 +30,19 @@ const uploadTone: Record<LocalUploadState, string> = {
   duplicate: "bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-900/60",
 };
 
+const isNzb = (p: string) => /\.nzb$/i.test(p);
+
+/** Where an item or upload is streamed from (AllDebrid or NZB). */
+function OriginBadge({ origin }: { origin: RemoteOrigin }) {
+  const { t } = useTranslation();
+  return (
+    <span title={t(`upload.remote.originTitle.${origin}`)} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:ring-sky-900/60">
+      {origin === "nzb" ? <Newspaper size={11} /> : <Link2 size={11} />}
+      {t(`upload.remote.origin.${origin}`)}
+    </span>
+  );
+}
+
 /** Accounts, coordinator and metadata keys live in the global settings. */
 export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Overview; onSettings: (focus: FixTarget) => void; settingsVersion?: number }) {
   const { t } = useTranslation();
@@ -43,6 +58,9 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   const [accounts, setAccounts] = useState<UsenetProfile[]>([]);
   // "" = every upload account (like Collaborate)
   const [account, setAccount] = useState<string>(() => localStorage.getItem(ACCOUNT_KEY) ?? "");
+  // AllDebrid link being typed (the field shows while `linkOpen`)
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [link, setLink] = useState("");
 
   useEffect(() => {
     ipc.getConfig().then((c) => setAccounts(uploadAccounts(c))).catch(() => {});
@@ -99,8 +117,13 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
   }
 
   async function addPaths(paths: string[]) {
+    // dropped NZBs are read from Usenet; everything else is scanned on disk
+    const nzbs = ov.upload_from_nzb ? paths.filter(isNzb) : [];
+    const rest = paths.filter((p) => !nzbs.includes(p));
+    if (nzbs.length) await addRemote("nzb", () => uploads.addNzb(nzbs, mode));
+    if (!rest.length) return;
     await run("scan", async () => {
-      const s = await api.scan(paths, mode);
+      const s = await api.scan(rest, mode);
       const ids = s.items.filter((i) => !i.chosen).map((i) => i.id);
       if (ids.length && (s.keys.tmdb || s.keys.tvdb)) {
         setSt(s);
@@ -109,6 +132,47 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
       }
       return s;
     });
+  }
+
+  /** Adds an AllDebrid link or NZBs, then identifies what was added. */
+  async function addRemote(label: string, f: () => Promise<RemoteAddReport>): Promise<boolean> {
+    setBusy(label);
+    setMessage(null);
+    try {
+      const r = await f();
+      setSt(r.state);
+      const text = [r.added ? t("upload.remote.added", { n: r.added }) : t("upload.remote.nothing")];
+      if (r.archives) text.push(t("upload.remote.archives", { n: r.archives }));
+      setMessage({ tone: !r.added ? "bad" : r.archives ? "info" : "good", text: text.join(" ") });
+      const ids = r.state.items.filter((i) => !i.chosen).map((i) => i.id);
+      if (r.added && ids.length && (r.state.keys.tmdb || r.state.keys.tvdb)) {
+        setBusy("identify");
+        setSt(await api.identify(ids));
+      }
+      return r.added > 0;
+    } catch (e) {
+      // an unknown error (AllDebrid, Usenet) is shown as it came
+      const raw = errorText(e);
+      const known = problem(raw);
+      setMessage({ tone: "bad", text: !known || known === t("renamer.problem.generic") ? `${t("renamer.problem.generic")} ${raw}` : known });
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function submitLink() {
+    const value = link.trim();
+    if (!value) return;
+    if (await addRemote("link", () => uploads.addLink(value, mode))) {
+      setLink("");
+      setLinkOpen(false);
+    }
+  }
+
+  async function addNzbFiles() {
+    const paths = await pickPaths(false, true, ["nzb"]).catch(() => null);
+    if (paths?.length) await addRemote("nzb", () => uploads.addNzb(paths, mode));
   }
 
   async function doUpload(ids: number[]) {
@@ -186,6 +250,16 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
         <Button variant="secondary" icon={<FolderPlus size={16} />} disabled={!!busy} onClick={() => add(true)}>
           {t("renamer.addFolder")}
         </Button>
+        {ov.upload_from_link && (
+          <Button variant="secondary" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy} aria-expanded={linkOpen} onClick={() => setLinkOpen((o) => !o)}>
+            {t("upload.remote.addLink")}
+          </Button>
+        )}
+        {ov.upload_from_nzb && (
+          <Button variant="secondary" icon={<Newspaper size={16} />} loading={busy === "nzb"} disabled={!!busy} onClick={addNzbFiles}>
+            {t("upload.remote.addNzb")}
+          </Button>
+        )}
         <label className="flex items-center gap-2 text-[13px] text-muted">
           {t("renamer.mode.label")}
           <select
@@ -217,6 +291,33 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
           </Button>
         </div>
       </div>
+
+      {linkOpen && ov.upload_from_link && (
+        <form
+          className="flex flex-wrap items-end gap-2 rounded-2xl border border-line bg-card p-3 shadow-card"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitLink();
+          }}
+        >
+          <label className="flex min-w-60 flex-1 flex-col gap-1 text-[13px] text-muted">
+            {t("upload.remote.linkLabel")}
+            <input
+              value={link}
+              onChange={(e) => setLink(e.target.value)}
+              placeholder={t("upload.remote.linkPlaceholder")}
+              autoFocus
+              spellCheck={false}
+              className="h-10 rounded-xl border border-line bg-field px-3 text-sm text-ink focus:border-violet-500 focus:outline-none"
+            />
+          </label>
+          <Button type="submit" icon={<Link2 size={16} />} loading={busy === "link"} disabled={!!busy || !link.trim()}>
+            {busy === "link" ? t("upload.remote.reading") : t("upload.remote.linkAdd")}
+          </Button>
+          <Button type="button" variant="ghost" aria-label={t("common.cancel")} icon={<X size={16} />} disabled={busy === "link"} onClick={() => setLinkOpen(false)} />
+          <p className="w-full text-xs text-muted">{t("upload.remote.linkHint")}</p>
+        </form>
+      )}
 
       {confirm && (
         <Notice
@@ -283,6 +384,7 @@ export default function Upload({ ov, onSettings, settingsVersion = 0 }: { ov: Ov
                       {it.original}
                     </span>
                     <StatusBadge status={it.status} />
+                    {it.origin && <OriginBadge origin={it.origin} />}
                   </div>
                   <div className="mt-1 flex items-center gap-2">
                     <ArrowRight size={14} className="shrink-0 text-violet-500" />
@@ -340,6 +442,20 @@ function Uploads({ list, onChange, collaborating }: { list: LocalUpload[]; onCha
     await uploads.pause(id, false);
     onChange();
   }
+  const problem = useProblem();
+  // Finished upload waiting for confirmation to be uploaded again from scratch.
+  const [freshId, setFreshId] = useState<string | null>(null);
+  const [freshError, setFreshError] = useState<{ id: string; text: string } | null>(null);
+  async function uploadFresh(id: string) {
+    setFreshId(null);
+    try {
+      await uploads.fresh(id);
+      setFreshError(null);
+    } catch (e) {
+      setFreshError({ id, text: problem(errorText(e)) ?? errorText(e) });
+    }
+    onChange();
+  }
   const [copyState, setCopyState] = useState<{ id: string; kind: "copied" | "unavailable" | "failed" } | null>(null);
   const [copyFallback, setCopyFallback] = useState<{ id: string; xml: string } | null>(null);
   if (!list.length) return null;
@@ -355,6 +471,7 @@ function Uploads({ list, onChange, collaborating }: { list: LocalUpload[]; onCha
                 <span className="min-w-0 flex-1 truncate text-sm font-medium" title={u.title}>
                   {u.title}
                 </span>
+                {u.origin && <OriginBadge origin={u.origin} />}
                 <span className={cx("inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium ring-1", live && u.paused ? uploadTone.cancelled : uploadTone[u.state])}>
                   {live && u.paused ? t("upload.state.paused") : t(`upload.state.${u.state}`)}
                 </span>
@@ -372,6 +489,9 @@ function Uploads({ list, onChange, collaborating }: { list: LocalUpload[]; onCha
                     {t("common.cancel")}
                   </Button>
                 ) : (
+                  <Button variant="ghost" className="h-7 px-2 text-xs" title={t("upload.list.fresh")} aria-label={t("upload.list.fresh")} icon={<RotateCcw size={14} />} onClick={() => setFreshId(freshId === u.id ? null : u.id)} />
+                )}
+                {!live && (
                   <Button variant="ghost" className="h-7 px-2 text-xs" aria-label={t("upload.list.dismiss")} icon={<Trash2 size={14} />} onClick={() => uploads.dismiss(u.id).then(onChange)} />
                 )}
               </div>
@@ -391,6 +511,29 @@ function Uploads({ list, onChange, collaborating }: { list: LocalUpload[]; onCha
                 >
                   {t("upload.collaborateActive")}
                 </Notice>
+              )}
+              {freshId === u.id && !live && (
+                <Notice
+                  tone="warn"
+                  action={
+                    <div className="flex shrink-0 gap-2">
+                      <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => setFreshId(null)}>
+                        {t("common.cancel")}
+                      </Button>
+                      <Button className="h-8 px-3 text-xs" icon={<RotateCcw size={14} />} onClick={() => uploadFresh(u.id)}>
+                        {t("upload.list.freshYes")}
+                      </Button>
+                    </div>
+                  }
+                >
+                  {t("upload.list.freshConfirm", { size: formatBytes(u.total_bytes) })}
+                </Notice>
+              )}
+              {freshError?.id === u.id && (
+                <p className="flex items-center gap-1 text-[12px] text-red-700 dark:text-red-300">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  {freshError.text}
+                </p>
               )}
               {(u.state === "running" || u.state === "done") && (
                 <div className="h-1.5 overflow-hidden rounded-full bg-field" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>

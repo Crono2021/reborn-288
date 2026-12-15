@@ -390,15 +390,19 @@ async fn local_files_to_nzb_in_memory_and_named_manifest() {
                 path: video.clone(),
                 name: "Dark (2017) - S02E08 - Fin y principio.mkv".into(),
                 folder: folder.clone(),
+                remote: None,
             },
             LocalFile {
                 path: subs.clone(),
                 name: "Dark (2017) - S02E08 - Fin y principio.spa.srt".into(),
                 folder: folder.clone(),
+                remote: None,
             },
         ],
         account: None,
         metadata: None,
+        fresh: None,
+        remote: None,
     };
 
     let r = e
@@ -524,9 +528,12 @@ async fn local_upload_needs_an_upload_account() {
             path: f,
             name: "A.mkv".into(),
             folder: vec![],
+            remote: None,
         }],
         account: None,
         metadata: None,
+        fresh: None,
+        remote: None,
     };
     let err = Arc::new(LocalUploads::default())
         .start(Arc::new(ctx), job)
@@ -615,9 +622,12 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
             path,
             name: "Dark - S02E08.mkv".into(),
             folder: vec!["Dark (2017)".into(), "Temporada 2".into()],
+            remote: None,
         }],
         account: None,
         metadata: Some(metadata.clone()),
+        fresh: None,
+        remote: None,
     };
 
     // Both endpoints are absent on the older coordinator.
@@ -665,6 +675,25 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
     );
     assert_eq!(publication.nzb_xml, xml);
 
+    // «Subir de nuevo desde cero»: a new id, so the checkpoints are not reused
+    // and every article is posted again; the coordinator gets a new NZB.
+    let fresh_id = uploads
+        .start(ctx.clone(), uploads.fresh_job(&id).unwrap())
+        .unwrap();
+    assert_ne!(fresh_id, id);
+    assert!(uploads.wait_idle(Duration::from_secs(30)).await);
+    let fresh = &uploads.list()[0];
+    assert_eq!(fresh.id, fresh_id);
+    assert_eq!(fresh.state, LocalUploadState::Done);
+    assert_eq!(fresh.coordinator, Some(LocalPublicationStatus::Submitted));
+    assert_eq!(uploads.list().len(), 2, "the previous upload stays listed");
+    assert!(e.nntp.article_count() > posts);
+    let publications = coordinator.local_publications();
+    assert_eq!(publications.len(), 2);
+    assert_eq!(publications[1].manifest.job_id, fresh_id);
+    assert_ne!(publications[1].nzb_xml, xml);
+    let posts = e.nntp.article_count();
+
     // A copy in a different path cannot reuse the first job's checkpoints.
     // The sample check still finds the healthy copy, before posting to Usenet.
     let mut sample = reborn_core::SampleHasher::new(bytes.len() as u64);
@@ -678,7 +707,7 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
     assert!(uploads.wait_idle(Duration::from_secs(30)).await);
     assert_eq!(uploads.list()[0].state, LocalUploadState::Duplicate);
     assert_eq!(e.nntp.article_count(), posts);
-    assert_eq!(coordinator.local_publications().len(), 1);
+    assert_eq!(coordinator.local_publications().len(), 2);
     assert!(
         ctx.output_dir().read_dir().unwrap().all(|entry| entry
             .unwrap()
@@ -687,6 +716,16 @@ async fn local_upload_checks_duplicates_and_delivers_from_memory() {
             .unwrap()
             != "nzb")
     );
+
+    // Asked explicitly, a fresh upload republishes even a known duplicate.
+    let again = uploads
+        .start(ctx.clone(), uploads.fresh_job(&copy_id).unwrap())
+        .unwrap();
+    assert!(uploads.wait_idle(Duration::from_secs(30)).await);
+    let again = uploads.list().into_iter().find(|u| u.id == again).unwrap();
+    assert_eq!(again.state, LocalUploadState::Done);
+    assert!(e.nntp.article_count() > posts);
+    assert_eq!(coordinator.local_publications().len(), 3);
 }
 
 /// «Subir» and «Colaborar» pause separately: the worker's manual pause does
@@ -705,9 +744,12 @@ async fn local_uploads_have_their_own_pause() {
                 path,
                 name: format!("{name}.mkv"),
                 folder: vec![],
+                remote: None,
             }],
             account: None,
             metadata: None,
+            fresh: None,
+            remote: None,
         }
     };
     let ctx = Arc::new(e.ctx);
@@ -745,4 +787,185 @@ async fn local_uploads_have_their_own_pause() {
     assert!(!view.paused);
     // a finished upload cannot be paused
     assert!(!uploads.set_paused(&second, true));
+}
+
+/// «Subir» from an AllDebrid magnet: the videos and subtitles are listed
+/// (archives left out) and streamed to Usenet with the normalized names,
+/// finding each file again even if the link lists them in another order.
+#[tokio::test]
+async fn remote_link_files_are_streamed_with_normalized_names() {
+    use reborn_testkit::alldebrid_mock::MockMagnet;
+    use reborn_worker::local_remote::RemoteOrigin;
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+    let e = env(Default::default()).await;
+    for (name, size, seed) in [("a", 456_789u64, 5u64), ("b", 1_234, 6), ("c", 9_000, 7)] {
+        let url = e.origin.add(name, FileSpec::new(size, seed));
+        e.ad.add_link(
+            &format!("https://ad.example/l/{name}"),
+            MockLink {
+                filename: name.into(),
+                size,
+                download_urls: vec![url],
+                delayed_polls: 0,
+                error: None,
+            },
+        );
+    }
+    let hash = "ab".repeat(20);
+    let magnet = |files: serde_json::Value| MockMagnet {
+        id: 42,
+        hash: hash.clone(),
+        name: "Movie.2020.1080p".into(),
+        size: 467_023,
+        status_code: 4,
+        files,
+    };
+    let video = serde_json::json!({"n": "Movie.2020.1080p.mkv", "s": 456_789, "l": "https://ad.example/l/a"});
+    let subs = serde_json::json!({"n": "Subs", "e": [{"n": "Movie.2020.es.srt", "s": 1_234, "l": "https://ad.example/l/b"}]});
+    let rar =
+        serde_json::json!({"n": "Extras.part01.rar", "s": 9_000, "l": "https://ad.example/l/c"});
+    e.ad.add_magnet(magnet(serde_json::json!([
+        {"n": "Movie.2020.1080p", "e": [video.clone(), subs.clone(), rar.clone()]}
+    ])));
+    let link = format!("magnet:?xt=urn:btih:{hash}");
+
+    let listing = e.ctx.list_remote_link(&link).await.unwrap();
+    assert_eq!(listing.archives, 1);
+    let names: Vec<&str> = listing.files.iter().map(|f| f.file.name.as_str()).collect();
+    assert_eq!(names, ["Movie.2020.1080p.mkv", "Movie.2020.es.srt"]);
+    assert_eq!(listing.files[1].file.path, ["Movie.2020.1080p", "Subs"]);
+    assert!(matches!(listing.origin, RemoteOrigin::AllDebrid { .. }));
+
+    let job = LocalJob {
+        title: "Movie (2020)".into(),
+        files: vec![
+            LocalFile {
+                path: Default::default(),
+                name: "Movie (2020) 1080p.mkv".into(),
+                folder: vec![],
+                remote: Some(listing.files[0].file.clone()),
+            },
+            LocalFile {
+                path: Default::default(),
+                name: "Movie (2020) 1080p.spa.srt".into(),
+                folder: vec![],
+                remote: Some(listing.files[1].file.clone()),
+            },
+        ],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin.clone()),
+    };
+
+    // the link now lists its files in another order
+    e.ad.add_magnet(magnet(serde_json::json!([
+        {"n": "Movie.2020.1080p", "e": [rar, subs, video]}
+    ])));
+    let r = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    assert!(!r.nzb_xml.contains("Movie"));
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&r.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.files[0].original_name, "Movie (2020) 1080p.mkv");
+    assert_eq!(manifest.files[0].sha256, synthetic::sha256_hex(5, 456_789));
+    assert_eq!(manifest.files[1].sha256, synthetic::sha256_hex(6, 1_234));
+
+    // the same link again: same job, nothing posted twice
+    let posts = e.nntp.article_count();
+    let r2 = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    assert_eq!(r2.job_id, r.job_id);
+    assert_eq!(e.nntp.article_count(), posts);
+
+    // a file that is no longer in the link is not uploaded
+    let mut gone = job.clone();
+    let missing = gone.files[0].remote.as_mut().unwrap();
+    missing.name = "Other.mkv".into();
+    missing.source_file_id = Some("not-in-the-link".into());
+    let err = e
+        .ctx
+        .run_local(&gone, &TransferControl::new(), None, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "remote_file_missing");
+}
+
+/// «Subir» from an NZB: its articles are downloaded from the Usenet account
+/// and posted again with new names; nothing touches the disk.
+#[tokio::test]
+async fn nzb_contents_are_uploaded_again() {
+    use reborn_worker::local_remote::RemoteOrigin;
+    use reborn_worker::local_upload::{LocalFile, LocalJob};
+    let e = env(Default::default()).await;
+    // an NZB to start from: a local file uploaded with an obfuscated name
+    let src = tempfile::tempdir().unwrap();
+    let video = src.path().join("x.mkv");
+    std::fs::write(&video, synthetic::bytes(9, 0, 333_333)).unwrap();
+    let first = LocalJob {
+        title: "first".into(),
+        files: vec![LocalFile {
+            path: video,
+            name: "Some.Movie.2021.mkv".into(),
+            folder: vec![],
+            remote: None,
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: None,
+    };
+    let r = e
+        .ctx
+        .run_local(&first, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    let nzb_path = src.path().join("release.nzb");
+    std::fs::write(&nzb_path, &r.nzb_xml).unwrap();
+
+    let listing = e.ctx.list_remote_nzb(&nzb_path).await.unwrap();
+    // PAR2 volumes of the NZB are not listed
+    assert_eq!(listing.files.len(), 1, "{:?}", listing.files);
+    assert_eq!(listing.files[0].file.size, 333_333);
+    assert!(listing.files[0].file.name.ends_with(".mkv"));
+    let RemoteOrigin::Nzb { sha256, .. } = &listing.origin else {
+        panic!("not an NZB origin");
+    };
+    assert_eq!(sha256.len(), 64);
+
+    let job = LocalJob {
+        title: "Some Movie (2021)".into(),
+        files: vec![LocalFile {
+            path: Default::default(),
+            name: "Some Movie (2021).mkv".into(),
+            folder: vec![],
+            remote: Some(listing.files[0].file.clone()),
+        }],
+        account: None,
+        metadata: None,
+        fresh: None,
+        remote: Some(listing.origin.clone()),
+    };
+    let posts = e.nntp.article_count();
+    let again = e
+        .ctx
+        .run_local(&job, &TransferControl::new(), None, 3)
+        .await
+        .unwrap();
+    assert!(e.nntp.article_count() > posts, "posted again");
+    assert_ne!(again.job_id, r.job_id);
+    let manifest: reborn_transfer::naming::Manifest =
+        serde_json::from_slice(&std::fs::read(&again.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.files[0].original_name, "Some Movie (2021).mkv");
+    assert_eq!(manifest.files[0].sha256, synthetic::sha256_hex(9, 333_333));
+
+    // a changed NZB is not the job that was queued
+    std::fs::write(&nzb_path, format!("{}\n", r.nzb_xml)).unwrap();
+    assert_eq!(job.job_id().unwrap_err().to_string(), "nzb_changed");
 }

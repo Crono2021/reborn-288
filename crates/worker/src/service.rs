@@ -1,6 +1,7 @@
 //! Local worker controls shared by the desktop and browser interfaces.
 
 use crate::config::{Paths, SourceKind, UsenetProfile};
+use crate::local_remote::RemoteListing;
 use crate::local_upload::{LocalJob, LocalUploadView, LocalUploads};
 use crate::runner::{self, RunObserver, WorkerContext};
 use crate::secrets::{LayeredStore, SecretStore, names};
@@ -183,8 +184,28 @@ impl LocalService {
         self.local_uploads.start(ctx, job).map_err(err)
     }
 
+    /// Queues the finished upload `id` again from scratch («Subir de nuevo
+    /// desde cero»): new articles, without reusing its checkpoints.
+    pub async fn upload_local_fresh(&self, id: &str) -> Res<String> {
+        let job = self.local_uploads.fresh_job(id).map_err(err)?;
+        self.upload_local(job).await
+    }
+
     pub fn local_uploads(&self) -> Vec<LocalUploadView> {
         self.local_uploads.list()
+    }
+
+    /// Videos and subtitles of an AllDebrid link for «Subir» (headers read
+    /// in streaming; nothing is downloaded to disk).
+    pub async fn list_remote_link(&self, link: &str) -> Res<RemoteListing> {
+        let ctx = self.ctx.read().await.clone();
+        ctx.list_remote_link(link).await.map_err(err)
+    }
+
+    /// Videos and subtitles of an NZB file on this computer for «Subir».
+    pub async fn list_remote_nzb(&self, path: &std::path::Path) -> Res<RemoteListing> {
+        let ctx = self.ctx.read().await.clone();
+        ctx.list_remote_nzb(path).await.map_err(err)
     }
 
     pub fn local_upload_nzb(&self, id: &str) -> Option<String> {
@@ -343,6 +364,7 @@ impl LocalService {
         Ok(Readiness {
             alldebrid,
             source,
+            source_usenet,
             destination,
             joined,
         })
@@ -377,6 +399,8 @@ impl LocalService {
         }
         Ok(Overview {
             alldebrid_configured: ready.alldebrid,
+            upload_from_link: ready.alldebrid,
+            upload_from_nzb: ready.source_usenet,
             source: ctx.config.source,
             checker_profile: ctx
                 .config
@@ -666,6 +690,8 @@ fn coordinator_url(raw: &str) -> Res<()> {
 struct Readiness {
     alldebrid: bool,
     source: bool,
+    /// A Usenet account to download NZB articles from is ready.
+    source_usenet: bool,
     destination: bool,
     joined: bool,
 }
@@ -679,6 +705,10 @@ impl Readiness {
 #[derive(Serialize)]
 pub struct Overview {
     alldebrid_configured: bool,
+    /// «Subir» can take an AllDebrid link (the account is configured).
+    upload_from_link: bool,
+    /// «Subir» can take an NZB (a Usenet account to download from is ready).
+    upload_from_nzb: bool,
     source: Option<SourceKind>,
     checker_profile: Option<String>,
     source_configured: bool,

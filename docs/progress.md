@@ -311,6 +311,39 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > - **Sin validar con servicios reales**: series con TheTVDB, la detección de un duplicado
 >   real (rama «reused») y el aviso de copia del XML ante un fallo de entrega.
 
+> **«Subir» desde un enlace de AllDebrid o un NZB (2026-12-15)** — **Implementado y simulado;
+> sin validar con servicios reales**: además de archivos del equipo, «Subir» acepta un enlace
+> (hoster o magnet) si hay cuenta de AllDebrid, y archivos `.nzb` (botón o arrastrándolos) si
+> hay una cuenta de Usenet de descarga. El contenido va en streaming a Usenet como en
+> «Colaborar»: no se descarga nada a disco.
+> - Listado (`crates/worker/src/local_remote.rs`, `list_remote_link`/`list_remote_nzb`):
+>   vídeos y subtítulos con su tamaño. Del NZB se leen los nombres reales del primer artículo
+>   (asuntos ofuscados), sin inspeccionar lo que el asunto ya dice que no es multimedia (PAR2,
+>   NFO…). Las cabeceras MKV/MP4 se leen en streaming con `StreamProbe` (como mucho 16 MiB
+>   del principio; en un MP4 con `moov` al final, también los últimos 8 MiB). Un nombre sin
+>   extensión se acepta si sus primeros bytes son de un contenedor de vídeo.
+> - Los comprimidos y partidos (`.rar`, `.r00`, `.001`, `.7z`…) se cuentan y se avisan, pero
+>   todavía no se suben (es la propuesta «archivos partidos», pendiente).
+> - Renombrador: `Session::add_remote` agrupa e identifica los archivos remotos con la misma
+>   lógica que `scan` (dividido en recogida + `ingest`, sin cambiar su comportamiento), sobre
+>   rutas ficticias que nunca se leen ni se escriben; `upload_plan` lleva el origen y qué
+>   archivo es cada uno. Comandos `up_add_link` y `up_add_nzb`; la fila muestra «AllDebrid» o «NZB».
+> - Subida: `LocalJob.remote` (`RemoteOrigin`: enlace, o ruta + SHA-256 del NZB) y
+>   `LocalFile.remote` (índice, nombre, carpetas, tamaño e id del proveedor). Al subir se vuelve
+>   a resolver el enlace y cada archivo se busca por id o por nombre + carpetas + tamaño (el
+>   orden puede cambiar); un NZB modificado da `nzb_changed`. Un trabajo NZB reparte la cuenta
+>   compartida entre descarga y subida como en «Colaborar». La comprobación de duplicados
+>   calcula las huellas sobre las fuentes remotas. Los trabajos guardados antes siguen cargando
+>   (campos opcionales); el protocolo con el coordinador no cambia.
+> - Pruebas: `remote_link_files_are_streamed_with_normalized_names` (magnet en `alldebrid_mock`
+>   con el orden cambiado entre el listado y la subida, `.rar` descartado, reanudación
+>   idempotente, archivo desaparecido) y `nzb_contents_are_uploaded_again` (NZB de `MockNntp`
+>   resubido con nombres nuevos y SHA-256 igual; NZB modificado). Unitarias de sondeo MKV y MP4
+>   con `moov` al final, clasificación de nombres, `add_remote` y compatibilidad de trabajos
+>   antiguos. UI revisada con `VITE_MOCK=1`.
+> - **Sin validar con servicios reales**: enlace y magnet con AllDebrid real, NZB de un
+>   indexador real (nombres ofuscados, artículos que faltan en una cuenta y están en otra).
+
 > **Renombrador multimedia (pestaña de la app de escritorio, 2026-12-03)** — **Simulado**:
 > renombrado local de películas y series que reproduce tinyMediaManager 3.1.18 con los
 > ajustes de la versión «Palantir» (plantillas de `movies.json`/`tvShows.json`, prefijos de
@@ -634,5 +667,8 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   coordinado procesa un trabajo cada vez).
 - Pestaña «Subir»: entrega real validada con una película (TMDB); falta validar
   series con TheTVDB y la detección de un duplicado real con el coordinador.
+- «Subir» desde enlace de AllDebrid o NZB: validar con servicios reales. Siguen
+  pendientes las propuestas de archivos partidos (`.rar` sin compresión y `.001`
+  unidos en streaming) y de origen Telegram.
 - Renombrador multimedia: validar con claves reales de TMDB/TheTVDB y con las
   instalaciones de la release (macOS, Windows y Linux) que la `libmediainfo` incluida carga.

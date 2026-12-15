@@ -582,9 +582,12 @@ async fn collaborating_requires_a_nick() {
             path: file,
             name: "Movie.mkv".into(),
             folder: vec![],
+            remote: None,
         }],
         account: None,
         metadata: None,
+        fresh: None,
+        remote: None,
     };
     assert_eq!(
         service.upload_local(job).await.unwrap_err(),

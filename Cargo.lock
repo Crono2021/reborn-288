@@ -2097,6 +2097,7 @@ dependencies = [
  "jiff",
  "keyring",
  "reborn-core",
+ "reborn-media",
  "reborn-nntp",
  "reborn-nzb",
  "reborn-protocol",

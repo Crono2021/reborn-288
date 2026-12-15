@@ -160,6 +160,10 @@ export interface SchedulePolicy {
 }
 export interface Overview {
   alldebrid_configured: boolean;
+  /** «Subir» can take an AllDebrid link (the account is configured). */
+  upload_from_link?: boolean;
+  /** «Subir» can take an NZB (a Usenet account to download from is ready). */
+  upload_from_nzb?: boolean;
   source: SourceKind | null;
   source_configured: boolean;
   destination_configured: boolean;
@@ -350,9 +354,12 @@ export interface FileMove {
   from_name: string;
   to_name: string;
 }
+/** Where a «Subir» item is streamed from (absent = files on this computer). */
+export type RemoteOrigin = "alldebrid" | "nzb";
 export interface RenameItem {
   id: number;
   kind: MediaKind;
+  origin?: RemoteOrigin;
   folder: string;
   original: string;
   proposed: string | null;
@@ -459,6 +466,14 @@ export interface LocalUpload {
   finished_at: number | null;
   /** Paused from «Subir» (its own pause; «Colaborar»'s pause does not apply). */
   paused?: boolean;
+  /** Streamed from an AllDebrid link or an NZB; `null` = local files. */
+  origin?: RemoteOrigin | null;
+}
+/** Items added from a link or NZB, and archives (.rar, .001…) left out. */
+export interface RemoteAddReport {
+  added: number;
+  archives: number;
+  state: RenamerState;
 }
 export const uploads = {
   start: (ids: number[], account: string | null) => call<{ started: number[]; failed: [number, string][]; state: RenamerState }>("up_start", { ids, account }),
@@ -466,7 +481,13 @@ export const uploads = {
   pause: (id: string, paused: boolean) => call<boolean>("up_pause", { id, paused }),
   cancel: (id: string) => call<boolean>("up_cancel", { id }),
   dismiss: (id: string) => call<boolean>("up_dismiss", { id }),
+  /** Queues a finished upload again from scratch (new articles, no checkpoints); returns the new id. */
+  fresh: (id: string) => call<string>("up_fresh", { id }),
   nzb: (id: string) => call<string | null>("up_nzb", { id }),
+  /** Adds the videos of an AllDebrid link (streamed, never downloaded to disk). */
+  addLink: (link: string, mode: ScanMode) => call<RemoteAddReport>("up_add_link", { link, mode }),
+  /** Adds the videos of NZB files (downloaded from Usenet while uploading). */
+  addNzb: (paths: string[], mode: ScanMode) => call<RemoteAddReport>("up_add_nzb", { paths, mode }),
 };
 
 /**
@@ -499,9 +520,10 @@ export function onFileDrop(handlers: { hover: (over: boolean) => void; drop: (pa
 }
 
 /** Native file/folder picker (tauri-plugin-dialog). `null` = cancelled. */
-export async function pickPaths(directory: boolean, multiple = true): Promise<string[] | null> {
+export async function pickPaths(directory: boolean, multiple = true, extensions?: string[]): Promise<string[] | null> {
   if (isWeb()) return null;
-  const r = await invoke<string | string[] | null>("plugin:dialog|open", { options: { directory, multiple, recursive: directory } });
+  const filters = extensions ? [{ name: extensions.join(", "), extensions }] : undefined;
+  const r = await invoke<string | string[] | null>("plugin:dialog|open", { options: { directory, multiple, recursive: directory, filters } });
   if (r == null) return null;
   return Array.isArray(r) ? r : [r];
 }

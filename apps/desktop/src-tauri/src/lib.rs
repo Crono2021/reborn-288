@@ -261,6 +261,9 @@ pub fn run() {
             upload::up_pause,
             upload::up_cancel,
             upload::up_dismiss,
+            upload::up_fresh,
+            upload::up_add_link,
+            upload::up_add_nzb,
             upload::up_nzb
         ])
         .run(tauri::generate_context!())

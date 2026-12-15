@@ -252,7 +252,7 @@ impl RunObserver {
 pub(crate) struct AccountPlan {
     accounts: Vec<engine::PostAccount>,
     split: Option<Arc<ConnectionSplit>>,
-    fetch: Option<NzbFetch>,
+    pub(crate) fetch: Option<NzbFetch>,
     newsgroups: Vec<String>,
     segment_size: u64,
 }
@@ -939,19 +939,10 @@ impl WorkerContext {
             .ok_or_else(|| {
                 SourceError::Unsupported("expected a direct NZBIndex NZB link".into())
             })?;
-        let nntp = self
-            .source_profile()
-            .and_then(|profile| self.nntp_config(profile))
-            .map_err(|e| SourceError::Auth(e.to_string()))?;
         // The other download accounts (often other backbones) are asked for
         // articles the main one lacks.
-        let fallbacks = self
-            .config
-            .download_profiles()
-            .into_iter()
-            .skip(1)
-            .map(|p| self.nntp_config(p))
-            .collect::<Result<Vec<_>, _>>()
+        let (nntp, fallbacks) = self
+            .download_nntp()
             .map_err(|e| SourceError::Auth(e.to_string()))?;
         let http = guarded_client(NetPolicy::STRICT, reborn_providers::http::USER_AGENT)
             .map_err(|e| SourceError::Network(e.without_url().to_string()))?;
@@ -1053,7 +1044,11 @@ impl WorkerContext {
         ))
     }
 
-    async fn with_retries<T, F, Fut>(&self, max_attempts: u32, mut f: F) -> Result<T, WorkerError>
+    pub(crate) async fn with_retries<T, F, Fut>(
+        &self,
+        max_attempts: u32,
+        mut f: F,
+    ) -> Result<T, WorkerError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, SourceError>>,
@@ -1239,7 +1234,7 @@ pub async fn open_source(
 /// Total size the download server reports for a file (Content-Length or
 /// Content-Range total), or `None` if it cannot be determined. Only the
 /// response headers are read; the body is dropped unread.
-async fn server_size(
+pub(crate) async fn server_size(
     provider: &AllDebridProvider,
     link: &reborn_providers::ResolvedLink,
     index: usize,

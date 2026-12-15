@@ -10,6 +10,7 @@ use super::naming::{self, Values};
 use super::parse::{self, VideoRole};
 use super::providers::{self, Candidate, Client, EpisodeList, MediaKind, Provider, ProviderError};
 use reborn_media::{lang, probe, score};
+use reborn_worker::local_remote::{RemoteFileRef, RemoteListing, RemoteOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,10 @@ pub const SUBTITLE_EXTENSIONS: &[&str] = &[
 
 const MAX_FILES: usize = 20_000;
 const MAX_DEPTH: usize = 12;
+
+/// Files found per folder: folder → (root the user picked, files, videos
+/// picked explicitly).
+type Folders = HashMap<PathBuf, (PathBuf, Vec<PathBuf>, HashSet<PathBuf>)>;
 
 fn positive_id(value: &str) -> Option<u64> {
     value.parse().ok().filter(|id| *id > 0)
@@ -157,6 +162,10 @@ pub enum Status {
 pub struct ItemView {
     pub id: u32,
     pub kind: MediaKind,
+    /// `alldebrid` or `nzb` for files streamed from a remote origin
+    /// («Subir»); `None` for files on this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub folder: String,
     pub original: String,
     pub proposed: Option<String>,
@@ -199,6 +208,21 @@ pub struct Session {
     /// (nothing is moved on disk), so a file that already has its normalized
     /// name is ready, and existing files are not conflicts.
     upload: bool,
+    /// Files of remote origins («Subir» only), by their stand-in path. That
+    /// path is never read nor written: it only carries the names and
+    /// folders the parsing works with.
+    remote: HashMap<PathBuf, RemotePart>,
+}
+
+/// A file listed from an AllDebrid link or an NZB.
+#[derive(Debug, Clone)]
+struct RemotePart {
+    origin: RemoteOrigin,
+    file: RemoteFileRef,
+    /// Container headers read in streaming when it was listed.
+    media: Option<MediaDetails>,
+    /// Stand-in folder of the origin (parent of every listed folder).
+    root: PathBuf,
 }
 
 /// What an item is uploaded as («Subir» tab): normalized names and folders,
@@ -211,6 +235,9 @@ pub struct UploadPlan {
     pub folder: Vec<String>,
     /// Each file on disk and its normalized name.
     pub files: Vec<(PathBuf, String)>,
+    /// For files of a remote origin: the origin and, aligned with `files`,
+    /// which of its files each one is.
+    pub remote: Option<(RemoteOrigin, Vec<RemoteFileRef>)>,
     /// Provider identity and episode selection used when publishing this upload.
     pub metadata: reborn_worker::local_upload::LocalMediaMetadata,
 }
@@ -417,6 +444,7 @@ impl Session {
     pub fn clear(&mut self) {
         self.items.clear();
         self.journal.clear();
+        self.remote.clear();
     }
 
     /// Adds what is under `paths` (files or folders). Files already in the
@@ -428,8 +456,7 @@ impl Session {
             .flat_map(|i| i.parts.iter().map(|p| p.path.clone()))
             .collect();
         // (folder) -> (root, files)
-        let mut folders: HashMap<PathBuf, (PathBuf, Vec<PathBuf>, HashSet<PathBuf>)> =
-            HashMap::new();
+        let mut folders: Folders = HashMap::new();
         for p in paths {
             let Ok(meta) = std::fs::symlink_metadata(p) else {
                 continue;
@@ -472,6 +499,88 @@ impl Session {
             }
         }
 
+        self.ingest(folders, &known, mode)
+    }
+
+    /// Adds the videos and subtitles of a remote origin («Subir»): an
+    /// AllDebrid link or an NZB, listed by the worker. They are grouped and
+    /// parsed like files on disk; their headers come from the listing.
+    /// Returns how many items were added.
+    pub fn add_remote(&mut self, listing: &RemoteListing, mode: ScanMode) -> usize {
+        let key = reborn_worker::runner::stable_id(&["remote-origin", &listing.origin.key()]);
+        // "downloads" is a generic folder: never taken as a title.
+        let root = PathBuf::from("/reborn-remote")
+            .join(&key[..key.len().min(16)])
+            .join("downloads");
+        let known: HashSet<PathBuf> = self
+            .items
+            .iter()
+            .flat_map(|i| i.parts.iter().map(|p| p.path.clone()))
+            .collect();
+        let clean = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c == '/' || c == '\\' || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+                .trim()
+                .to_string()
+        };
+        let mut folders: Folders = HashMap::new();
+        for listed in &listing.files {
+            let mut name = clean(&listed.file.name);
+            let ext = ext_of(Path::new(&name));
+            if !VIDEO_EXTENSIONS.contains(&ext.as_str())
+                && !SUBTITLE_EXTENSIONS.contains(&ext.as_str())
+                && let Some(sniffed) = &listed.sniffed_ext
+            {
+                name = format!("{name}.{sniffed}");
+            }
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            let mut path = root.clone();
+            for dir in &listed.file.path {
+                let dir = clean(dir);
+                if !dir.is_empty() && dir != "." && dir != ".." {
+                    path.push(dir);
+                }
+            }
+            path.push(&name);
+            let video = VIDEO_EXTENSIONS.contains(&ext_of(&path).as_str());
+            if !video && !is_subtitle(&path) {
+                continue;
+            }
+            self.remote.insert(
+                path.clone(),
+                RemotePart {
+                    origin: listing.origin.clone(),
+                    file: listed.file.clone(),
+                    media: listed.media.clone(),
+                    root: root.clone(),
+                },
+            );
+            let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let e = folders
+                .entry(folder)
+                .or_insert_with(|| (root.clone(), Vec::new(), HashSet::new()));
+            if !e.1.contains(&path) {
+                e.1.push(path.clone());
+            }
+            if video {
+                e.2.insert(path);
+            }
+        }
+        self.ingest(folders, &known, mode)
+    }
+
+    /// Groups the files of each folder into items, parses their names and
+    /// reads their technical details. `known` files are skipped.
+    fn ingest(&mut self, mut folders: Folders, known: &HashSet<PathBuf>, mode: ScanMode) -> usize {
         let mut new_items: Vec<Item> = Vec::new();
         let mut keys: Vec<_> = folders.keys().cloned().collect();
         keys.sort();
@@ -544,7 +653,10 @@ impl Session {
                             } else {
                                 String::new()
                             },
-                            size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                            size: match self.remote.get(p) {
+                                Some(r) => r.file.size,
+                                None => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                            },
                         }
                     })
                     .collect();
@@ -693,11 +805,16 @@ impl Session {
             .map(|n| n.get().min(4))
             .unwrap_or(2);
         let chunk = new_items.len().div_ceil(workers).max(1);
+        let remote = &self.remote;
         std::thread::scope(|s| {
             for items in new_items.chunks_mut(chunk) {
                 s.spawn(move || {
                     for it in items {
-                        it.details = mediainfo::analyze(&it.parts[0].path);
+                        it.details = match remote.get(&it.parts[0].path) {
+                            // read in streaming when listed; never from disk
+                            Some(r) => r.media.clone().unwrap_or_default(),
+                            None => mediainfo::analyze(&it.parts[0].path),
+                        };
                         // Cross-check container audio tracks against filename language tokens.
                         let fname = name_of(&it.parts[0].path);
                         let header_langs: Vec<String> = it
@@ -905,6 +1022,26 @@ impl Session {
         })?;
         let files: Vec<(PathBuf, String)> =
             moves.into_iter().map(|(f, t)| (f, name_of(&t))).collect();
+        // every file of an item comes from the same place
+        let remote = match self.remote.get(&files[0].0) {
+            None if files.iter().any(|(f, _)| self.remote.contains_key(f)) => {
+                return Err("mixed_origin".into());
+            }
+            None => None,
+            Some(first) => {
+                let refs = files
+                    .iter()
+                    .map(|(f, _)| {
+                        self.remote
+                            .get(f)
+                            .filter(|r| r.origin == first.origin)
+                            .map(|r| r.file.clone())
+                            .ok_or_else(|| "mixed_origin".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some((first.origin.clone(), refs))
+            }
+        };
         let stem = Path::new(&files[0].1)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -943,6 +1080,7 @@ impl Session {
             title,
             folder,
             files,
+            remote,
             metadata: reborn_worker::local_upload::LocalMediaMetadata {
                 kind: match it.kind {
                     MediaKind::Movie => reborn_worker::local_upload::LocalMediaKind::Movie,
@@ -1152,6 +1290,27 @@ impl Session {
 
     /// Every item with its proposal and status; conflicts are checked
     /// across the whole list and against the disk.
+    /// How a path is shown: as is, or for a remote file its folders inside
+    /// the link or NZB (its stand-in path means nothing to the user).
+    fn shown(&self, p: &Path) -> String {
+        let root = self.remote.get(p).map(|r| &r.root).or_else(|| {
+            self.remote
+                .values()
+                .map(|r| &r.root)
+                .find(|root| p.starts_with(root))
+        });
+        match root {
+            Some(root) => p
+                .strip_prefix(root)
+                .unwrap_or(p)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/"),
+            None => p.display().to_string(),
+        }
+    }
+
     pub fn views(&self) -> Vec<ItemView> {
         let plans: Vec<Result<Vec<(PathBuf, PathBuf)>, String>> =
             self.items.iter().map(|it| self.plan(it)).collect();
@@ -1244,7 +1403,7 @@ impl Session {
                 moves = list
                     .iter()
                     .map(|(f, t)| FileMove {
-                        from: f.display().to_string(),
+                        from: self.shown(f),
                         to: t.display().to_string(),
                         from_name: name_of(f),
                         to_name: name_of(t),
@@ -1258,10 +1417,8 @@ impl Session {
         ItemView {
             id: it.id,
             kind: it.kind,
-            folder: first
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+            origin: self.remote.get(first).map(|r| r.origin.kind().to_string()),
+            folder: first.parent().map(|p| self.shown(p)).unwrap_or_default(),
             original: name_of(first),
             proposed,
             moves,
@@ -2001,6 +2158,103 @@ mod tests {
         assert_eq!(tv_plan.metadata.tvdb_id, Some(73244));
         assert_eq!(tv_plan.metadata.season, Some(2));
         assert_eq!(tv_plan.metadata.episodes, vec![3]);
+    }
+
+    #[test]
+    fn remote_files_are_grouped_without_touching_the_disk() {
+        use reborn_worker::local_remote::{RemoteFileRef, RemoteListedFile, RemoteListing};
+        let file = |index, name: &str, path: &[&str], size| RemoteFileRef {
+            index,
+            name: name.into(),
+            path: path.iter().map(|s| s.to_string()).collect(),
+            size,
+            source_file_id: Some(format!("id{index}")),
+        };
+        let origin = RemoteOrigin::AllDebrid {
+            link: "magnet:?xt=urn:btih:abababababababababababababababababababab".into(),
+        };
+        let listing = RemoteListing {
+            origin: origin.clone(),
+            files: vec![
+                RemoteListedFile {
+                    file: file(
+                        0,
+                        "Heat.1995.1080p.mkv",
+                        &["Heat.1995.1080p"],
+                        5_000_000_000,
+                    ),
+                    sniffed_ext: Some("mkv".into()),
+                    media: Some(MediaDetails {
+                        width: 1920,
+                        height: 1080,
+                        video_codec: "h264".into(),
+                        ..Default::default()
+                    }),
+                },
+                RemoteListedFile {
+                    file: file(1, "Heat.1995.1080p.spa.srt", &["Heat.1995.1080p"], 40_000),
+                    sniffed_ext: None,
+                    media: None,
+                },
+                // an obfuscated name: a video only because of its first bytes
+                RemoteListedFile {
+                    file: file(2, "k2j1h9q7x8v3", &[], 2_000_000_000),
+                    sniffed_ext: Some("mkv".into()),
+                    media: Some(MediaDetails {
+                        container_title: "Inception (2010)".into(),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            archives: 2,
+        };
+        let mut s = Session::for_upload();
+        assert_eq!(s.add_remote(&listing, ScanMode::Movies), 2);
+        // the same link again adds nothing
+        assert_eq!(s.add_remote(&listing, ScanMode::Movies), 0);
+
+        let heat = s
+            .items
+            .iter_mut()
+            .find(|i| i.title == "Heat")
+            .expect("heat");
+        assert_eq!(heat.year, 1995);
+        assert_eq!(heat.parts[0].size, 5_000_000_000);
+        assert_eq!(heat.details.width, 1920);
+        assert_eq!(heat.subs.len(), 1);
+        heat.chosen = Some(movie("Heat", 1995, "949"));
+        let heat_id = heat.id;
+        let inception = s
+            .items
+            .iter()
+            .find(|i| i.id != heat_id)
+            .expect("obfuscated item");
+        assert_eq!(inception.title, "Inception");
+        assert_eq!(inception.year, 2010);
+
+        let view = s
+            .views()
+            .into_iter()
+            .find(|v| v.id == heat_id)
+            .expect("view");
+        assert_eq!(view.origin.as_deref(), Some("alldebrid"));
+        assert_eq!(view.folder, "Heat.1995.1080p");
+        assert_eq!(view.status, Status::Ready);
+
+        let plan = s.upload_plan(heat_id).expect("plan");
+        let (plan_origin, refs) = plan.remote.clone().expect("remote plan");
+        assert_eq!(plan_origin, origin);
+        let indices: Vec<usize> = refs.iter().map(|r| r.index).collect();
+        assert_eq!(indices, [0, 1]);
+        let job = crate::upload::job_of(plan, None);
+        assert_eq!(job.remote, Some(origin));
+        assert!(job.files.iter().all(|f| f.path.as_os_str().is_empty()));
+        assert_eq!(
+            job.files[0].remote.as_ref().map(|r| r.size),
+            Some(5_000_000_000)
+        );
+        assert!(job.files[1].name.ends_with(".srt"));
+        assert!(job.job_id().is_ok());
     }
 
     #[test]

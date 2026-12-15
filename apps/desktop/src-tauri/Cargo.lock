@@ -3504,6 +3504,7 @@ dependencies = [
  "jiff 1.0.3",
  "keyring",
  "reborn-core",
+ "reborn-media",
  "reborn-nntp",
  "reborn-nzb",
  "reborn-protocol",

@@ -84,6 +84,7 @@ export function installMocks() {
         const total = 4.7e9;
         return {
           alldebrid_configured: sourceOk, source: cfg.source, source_configured: sourceOk, destination_configured: destination, coordinator_joined: joined,
+          upload_from_link: sourceOk, upload_from_nzb: destination,
           keyring_available: true, coordinator_url: joined ? "https://coord.example" : null, default_coordinator_url: "https://coord.example",
           worker_running: running && destination, worker_error: forced === "problem" ? "worker: usenet: authentication failed (481): Authentication failed" : null,
           worker_job: active ? { total_bytes: total, total_segments: 6556, bytes_downloaded: 0, bytes_uploaded: 0, bytes_confirmed: Math.min(total, 1.9e9 + el * 76e6), segments_confirmed: 0, segments_skipped: 0, post_retries: 0, connections_open: 30 } : null,
@@ -225,6 +226,17 @@ function renamerMock() {
         return { report: { renamed: n, skipped: 0, failed: [] }, state: state() };
       }
       case "mr_history": return structuredClone(history.slice(0, Number(a?.limit ?? 100)));
+      // «Subir» from an AllDebrid link or an NZB (mock only: see uploadMock)
+      case "mock_add_remote": {
+        const origin = a.origin as "alldebrid" | "nzb";
+        const id = Math.max(0, ...items.map((i) => i.id)) + 1;
+        const added: Item[] = origin === "alldebrid"
+          ? [{ id, kind: "movie", origin, folder: "Oppenheimer.2023.2160p.UHD.BluRay", original: "Oppenheimer.2023.2160p.UHD.BluRay.mkv", proposed: "Oppenheimer (2023) 2160p HDR10 DTS-HD MA.mkv", moves: [{ from: "Oppenheimer.2023.2160p.UHD.BluRay/Oppenheimer.2023.2160p.UHD.BluRay.mkv", to: "/b/o", from_name: "Oppenheimer.2023.2160p.UHD.BluRay.mkv", to_name: "Oppenheimer (2023) 2160p HDR10 DTS-HD MA.mkv" }], title: "Oppenheimer", year: 2023, season: -1, episodes: [], details: { ...det("2160p", "DTS-HD MA"), size: 61.3e9 }, candidates: [cand("872585", "Oppenheimer", 2023, 1)], chosen: cand("872585", "Oppenheimer", 2023, 1), auto_chosen: true, status: "ready", problem: null }]
+          : [{ id, kind: "movie", origin, folder: "", original: "a8f3k2j1h9q7.mkv", proposed: "Perfect Days (2023) 1080p EAC3.mkv", moves: [{ from: "a8f3k2j1h9q7.mkv", to: "/b/p", from_name: "a8f3k2j1h9q7.mkv", to_name: "Perfect Days (2023) 1080p EAC3.mkv" }], title: "Perfect Days", year: 2023, season: -1, episodes: [], details: { ...det("1080p", "EAC3"), size: 7.9e9, container_title: "Perfect Days (2023)" }, match_source: "container_title", candidates: [cand("976893", "Perfect Days", 2023, 1)], chosen: cand("976893", "Perfect Days", 2023, 1), auto_chosen: true, status: "ready", problem: null }];
+        const archives = a.archives as number;
+        if (!a.none) items.push(...added);
+        return { added: a.none ? 0 : added.length, archives, state: state() };
+      }
       default: return state();
     }
   };
@@ -232,7 +244,7 @@ function renamerMock() {
 
 /** «Subir»: uploads advance at ~400 MB/s after a short wait in the queue. */
 function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, joined: () => boolean, scenario: string | null) {
-  type Up = { id: string; title: string; files: { name: string; folder: string[]; size: number }[]; total_bytes: number; started: number; cancelled: boolean; created_at: number; duplicate: boolean; pausedAt?: number };
+  type Up = { id: string; title: string; files: { name: string; folder: string[]; size: number }[]; total_bytes: number; started: number; cancelled: boolean; created_at: number; duplicate: boolean; pausedAt?: number; origin?: string | null };
   let list: Up[] = [];
   let n = 0;
   const view = (u: Up) => {
@@ -241,7 +253,7 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
     const state = u.duplicate ? "duplicate" : u.cancelled ? "cancelled" : el < 2 ? "queued" : sent >= u.total_bytes ? "done" : "running";
     const coordinator = state === "done" && joined() ? scenario === "fallback" ? "unsupported" : scenario === "send-failed" ? "failed" : "submitted" : null;
     return {
-      id: u.id, title: u.title, files: u.files, total_bytes: u.total_bytes, state,
+      id: u.id, title: u.title, files: u.files, total_bytes: u.total_bytes, state, origin: u.origin ?? null,
       progress: { total_bytes: u.total_bytes, total_segments: 0, bytes_downloaded: sent, bytes_uploaded: sent, bytes_confirmed: sent, segments_confirmed: 0, segments_skipped: 0, post_retries: 0, connections_open: state === "running" ? 30 : 0 },
       nzb_available: state === "done" && coordinator !== "submitted",
       manifest_path: state === "done" ? `/Users/demo/Library/Application Support/reborn/nzb/${u.title}.manifest.json` : null,
@@ -252,7 +264,7 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
   return (cmd: string, a: Record<string, unknown>) => {
     switch (cmd) {
       case "up_start": {
-        const st = mr("mr_state", {}) as { items: { id: number; kind: string; status: string; proposed: string | null; title: string; chosen: { title: string; year: number } | null; details: { size: number } }[] };
+        const st = mr("mr_state", {}) as { items: { id: number; kind: string; status: string; proposed: string | null; title: string; chosen: { title: string; year: number } | null; details: { size: number }; origin?: string }[] };
         const started: number[] = [];
         const failed: [number, string][] = [];
         for (const id of a.ids as number[]) {
@@ -262,7 +274,7 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
           const stem = name.replace(/\.[^.]+$/, "");
           const show = it.chosen ? `${it.chosen.title} (${it.chosen.year}) [tvdbid=412]` : it.title;
           const folder = it.kind === "tv" ? [show, "Temporada 2 1080p"] : [];
-          list.push({ id: `u${++n}`, title: it.kind === "tv" ? `${show} - ${stem}` : stem, files: [{ name, folder, size: it.details.size }], total_bytes: it.details.size, started: scenario === "duplicate" ? Date.now() - 10_000 : Date.now(), cancelled: false, created_at: Math.floor(Date.now() / 1000), duplicate: scenario === "duplicate" });
+          list.push({ id: `u${++n}`, title: it.kind === "tv" ? `${show} - ${stem}` : stem, files: [{ name, folder, size: it.details.size }], total_bytes: it.details.size, started: scenario === "duplicate" ? Date.now() - 10_000 : Date.now(), cancelled: false, created_at: Math.floor(Date.now() / 1000), duplicate: scenario === "duplicate", origin: it.origin ?? null });
           started.push(id);
         }
         return { started, failed, state: mr("mr_remove", { ids: started }) };
@@ -277,7 +289,20 @@ function uploadMock(mr: (cmd: string, a: Record<string, unknown>) => unknown, jo
         return true;
       }
       case "up_cancel": { const u = list.find((x) => x.id === a.id); if (u) u.cancelled = true; return !!u; }
+      case "up_fresh": {
+        const u = list.find((x) => x.id === a.id);
+        if (!u || ["queued", "running"].includes(view(u).state)) throw "already_uploading";
+        list.push({ ...u, id: `u${++n}`, started: Date.now(), cancelled: false, created_at: Math.floor(Date.now() / 1000), duplicate: false, pausedAt: undefined });
+        return list[list.length - 1].id;
+      }
       case "up_dismiss": { const before = list.length; list = list.filter((x) => x.id !== a.id || ["queued", "running"].includes(view(x).state)); return list.length !== before; }
+      // a link containing "rar" only has archives; "bad" is not supported
+      case "up_add_link": {
+        const link = String(a.link);
+        if (link.includes("bad")) throw "unsupported_link";
+        return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "alldebrid", archives: link.includes("rar") ? 3 : 0, none: link.includes("rar") })), 900));
+      }
+      case "up_add_nzb": return new Promise((ok) => setTimeout(() => ok(mr("mock_add_remote", { origin: "nzb", archives: 1 })), 900));
       default: return null;
     }
   };
