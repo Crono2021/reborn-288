@@ -1455,11 +1455,33 @@ async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String>
     let e2s = |e: reborn_worker::WorkerError| e.to_string();
     let source_nntp = ctx.nntp_config(from_profile).map_err(e2s)?;
     let target_nntp = ctx.nntp_config(to_profile).map_err(e2s)?;
-    let max_allowed = from_profile.connections().min(to_profile.connections());
-    let connections = args
-        .connections
-        .map(|c| c.max(1))
-        .unwrap_or_else(|| max_allowed.clamp(1, 8));
+    let max_allowed = from_profile
+        .connections()
+        .min(to_profile.connections())
+        .max(1);
+    let connections = match args.connections {
+        Some(c) => {
+            let requested = c.max(1);
+            if requested > max_allowed {
+                eprintln!(
+                    "warning: --connections {requested} exceeds profile limit ({max_allowed}); \
+                     capping to {max_allowed}"
+                );
+                max_allowed
+            } else {
+                requested
+            }
+        }
+        None => max_allowed.min(8),
+    };
+    if let Some(groups) = &args.group {
+        if groups.is_empty() {
+            return Err("at least one newsgroup is required".into());
+        }
+        if let Some(bad) = groups.iter().find(|g| !reborn_nzb::validate_group(g)) {
+            return Err(format!("invalid newsgroup '{bad}'"));
+        }
+    }
     let nzb_paths = collect_nzb_paths(&args.inputs)?;
     let rescue_cfg = reborn_transfer::rescue::RescueConfig {
         connections,
@@ -1473,6 +1495,7 @@ async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String>
 
     let mut total_complete = 0usize;
     let mut total_incomplete = 0usize;
+    let mut total_failed = 0usize;
     let mut total_posted = 0usize;
     let mut total_verified = 0usize;
     let mut total_bytes = 0u64;
@@ -1482,10 +1505,22 @@ async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String>
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let nzb = reborn_nzb::Nzb::parse(&bytes)
-            .map_err(|e| format!("invalid NZB {}: {e}", path.display()))?;
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                total_failed += 1;
+                println!("✗ {}  read error: {e}", path.display());
+                continue;
+            }
+        };
+        let nzb = match reborn_nzb::Nzb::parse(&bytes) {
+            Ok(n) => n,
+            Err(e) => {
+                total_failed += 1;
+                println!("✗ {}  invalid NZB: {e}", path.display());
+                continue;
+            }
+        };
         match reborn_transfer::rescue::rescue_nzb(
             &nzb,
             &source_nntp,
@@ -1550,6 +1585,9 @@ async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String>
                     );
                 }
             }
+            Err(reborn_transfer::rescue::RescueError::Cancelled) => {
+                return Err("cancelled".into());
+            }
             Err(reborn_transfer::rescue::RescueError::TooManyMissing { missing, limit }) => {
                 total_incomplete += 1;
                 println!(
@@ -1557,16 +1595,24 @@ async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String>
                     path.display()
                 );
             }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(e) => {
+                total_failed += 1;
+                println!(
+                    "✗ {}  error: {}",
+                    path.display(),
+                    reborn_core::redact(&e.to_string())
+                );
+            }
         }
     }
 
     if nzb_paths.len() > 1 {
         println!(
-            "Summary: {} NZB(s) — {} complete, {} incomplete · {} segments posted ({} verified, {})",
+            "Summary: {} NZB(s) — {} complete, {} incomplete, {} failed · {} segments posted ({} verified, {})",
             nzb_paths.len(),
             total_complete,
             total_incomplete,
+            total_failed,
             total_posted,
             total_verified,
             ByteSize(total_bytes)
@@ -1579,7 +1625,12 @@ async fn run_rescue(ctx: &WorkerContext, args: RescueArgs) -> Result<(), String>
             args.to
         );
     }
-    Ok(())
+    match (total_incomplete, total_failed) {
+        (0, 0) => Ok(()),
+        (inc, 0) => Err(format!("{inc} NZB(s) incomplete")),
+        (0, fail) => Err(format!("{fail} NZB(s) failed")),
+        (inc, fail) => Err(format!("{inc} NZB(s) incomplete, {fail} failed")),
+    }
 }
 
 fn ctrl_c_token() -> tokio_util::sync::CancellationToken {

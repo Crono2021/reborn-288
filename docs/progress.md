@@ -1,9 +1,24 @@
 # Estado del proyecto
 
-Última actualización: 2026-12-08.
+Última actualización: 2026-12-16.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
+
+> **Rescate quirúrgico de segmentos NZB (`reborn rescue`, 2026-12-16)** —
+> **Implementado** / **Simulado** (no validado real): nuevo módulo
+> `reborn_transfer::rescue` y subcomando CLI `reborn rescue <rutas...> --from
+> <perfil> --to <perfil>` para reparar NZBs incompletos por pérdidas puntuales
+> de propagación entre backbones. Comprueba disponibilidad con `STAT` en
+> pipeline en destino, confirma faltantes en origen, descarga solo esos cuerpos,
+> valida yEnc/CRC32, republica conservando el `Message-ID` original (reconstruyendo
+> `From`/`Subject` desde el NZB) y verifica con `STAT` posterior que el destino
+> conserva el `Message-ID`. Incluye `--dry-run`, tope `--max-segments`, recorte
+> de `--connections` al límite de los perfiles, tolerancia a fallos por fichero
+> en lotes y código de salida distinto de 0 si algún NZB queda incompleto o
+> falla. Probado con servidores `MockNntp` (`reborn-transfer --test rescue`,
+> `reborn-cli --test rescue`); **pendiente** validarlo contra proveedores
+> Usenet reales.
 
 > **Rendimiento en ARM sin AES: PAR2 por lotes y ChaCha20 (D42, D43,
 > 2026-12-08)** — **Validado real** en una Raspberry Pi 4B (4× Cortex-A72 sin

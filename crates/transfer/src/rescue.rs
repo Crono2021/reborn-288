@@ -9,6 +9,12 @@
 //! validates their yEnc integrity (CRC32), re-posts them to the destination
 //! preserving the exact original `Message-ID`, and confirms via `STAT` that
 //! the destination kept those `Message-ID`s.
+//!
+//! Note on headers: re-posted `From` and `Subject` headers are reconstructed
+//! from the NZB file's metadata (only `BODY` is fetched from `source`, not
+//! original `HEAD`/`ARTICLE` headers). Because Usenet downloaders retrieve
+//! articles strictly by `Message-ID`, this does not affect downloads or
+//! verification.
 
 use reborn_nntp::{Article, NntpConfig, NntpConnection, NntpError, availability};
 use reborn_nzb::{Nzb, NzbError, validate_group};
