@@ -2,14 +2,18 @@
 //! The same runner executes coordinator jobs (the coordinator only supplies
 //! the link and receives the NZB).
 
-use crate::config::{Paths, UsenetProfile, WorkerConfig, write_private};
+use crate::config::{
+    NetworkSettings, Paths, ProxyProvider, UsenetProfile, WorkerConfig, write_private,
+};
 use crate::nzb_source::NzbFetch;
 use crate::schedule::{Availability, Scheduler};
 use crate::secrets::{SecretStore, names};
 use reborn_core::Secret;
 use reborn_nntp::NntpConfig;
 use reborn_provider_alldebrid::{AllDebridConfig, AllDebridProvider};
-use reborn_providers::net_guard::{NetPolicy, guarded_client};
+use reborn_providers::net_guard::{
+    NetPolicy, ProxyConfig, check_url, guarded_client, guarded_client_with_proxy,
+};
 use reborn_providers::{ByteSource, ResolvedLink, SourceError, SourceFile, SourceProvider};
 use reborn_transfer::ConnectionSplit;
 use reborn_transfer::engine::FileInput;
@@ -95,6 +99,7 @@ impl WorkerError {
 #[derive(Debug, Clone)]
 pub struct Overrides {
     pub alldebrid_base_url: Option<String>,
+    pub ip_check_url: Option<String>,
     pub policy: NetPolicy,
     pub retry_base: Duration,
     pub schedule_tick: Duration,
@@ -104,6 +109,7 @@ impl Default for Overrides {
     fn default() -> Self {
         Self {
             alldebrid_base_url: None,
+            ip_check_url: None,
             policy: NetPolicy::STRICT,
             retry_base: Duration::from_secs(15),
             schedule_tick: Duration::from_secs(15),
@@ -191,6 +197,13 @@ pub(crate) async fn compute_source_sample_hash(
     hasher.finalize_hex()
 }
 
+struct CachedAllDebrid {
+    key_fp: String,
+    base_url: Option<String>,
+    proxy_fp: Option<String>,
+    provider: AllDebridProvider,
+}
+
 pub struct WorkerContext {
     pub paths: Paths,
     pub config: WorkerConfig,
@@ -207,10 +220,13 @@ pub struct WorkerContext {
     /// Persistent pool of authenticated NNTP posting connections shared across
     /// files and consecutive jobs.
     pub nntp_pool: Arc<reborn_transfer::NntpPool>,
+    /// Live HTTP proxy settings (shared across reloads so toggling the proxy
+    /// takes effect immediately without restarting the worker or application).
+    pub network: Arc<std::sync::RwLock<NetworkSettings>>,
     /// Connection budget shared by the foreground coordinated job and its tail.
     upload_gate: std::sync::Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
     /// Cached AllDebrid client (reuses HTTP/TLS keep-alive pool across jobs).
-    alldebrid_cache: std::sync::Mutex<Option<(String, Option<String>, AllDebridProvider)>>,
+    alldebrid_cache: std::sync::Mutex<Option<CachedAllDebrid>>,
 }
 
 /// Live view of a running job (UI, coordinator heartbeats).
@@ -293,6 +309,7 @@ impl WorkerContext {
         let limits = Arc::new(Limits::new(config.limits.download, config.limits.upload));
         let scheduler = Scheduler::load(config.schedule.clone(), &paths.counters_file());
         let slots = config.limits.max_concurrent_jobs.max(1);
+        let network = Arc::new(std::sync::RwLock::new(config.network.clone()));
         Ok(Self {
             paths,
             config,
@@ -305,9 +322,40 @@ impl WorkerContext {
             replica: Arc::default(),
             status: Arc::default(),
             nntp_pool: Arc::new(reborn_transfer::NntpPool::new()),
+            network,
             upload_gate: std::sync::Mutex::new(None),
             alldebrid_cache: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Resolves the active explicit proxy for `provider` from the live
+    /// [`NetworkSettings`]. Returns `Ok(None)` when proxying is disabled.
+    pub fn proxy_for(&self, provider: ProxyProvider) -> Result<Option<ProxyConfig>, WorkerError> {
+        let net = self.network.read().unwrap().clone();
+        if !net.enabled {
+            return Ok(None);
+        }
+        let p = net.provider(provider);
+        if !p.enabled {
+            return Ok(None);
+        }
+        let url = p.url.clone().ok_or_else(|| {
+            WorkerError::NotConfigured(format!("proxy URL for '{}'", provider.as_str()))
+        })?;
+        let password = match &p.username {
+            Some(_) => self
+                .secrets
+                .get(&names::proxy_password(provider.as_str()))?,
+            None => None,
+        };
+        let cfg = ProxyConfig {
+            url,
+            username: p.username.clone(),
+            password,
+        };
+        cfg.validate()
+            .map_err(|e| WorkerError::Other(e.to_string()))?;
+        Ok(Some(cfg))
     }
 
     pub fn alldebrid(&self) -> Result<AllDebridProvider, WorkerError> {
@@ -317,19 +365,35 @@ impl WorkerContext {
             .ok_or_else(|| WorkerError::NotConfigured("AllDebrid API key".into()))?;
         let key_fp = stable_id(&["alldebrid-key", key.expose()]);
         let base_override = self.overrides.alldebrid_base_url.clone();
-        if let Some((fp, base, cached)) = self.alldebrid_cache.lock().unwrap().as_ref()
-            && *fp == key_fp
-            && *base == base_override
+        let proxy = self.proxy_for(ProxyProvider::Alldebrid)?;
+        let proxy_fp = proxy.as_ref().map(|p| {
+            stable_id(&[
+                "proxy",
+                &p.url,
+                p.username.as_deref().unwrap_or(""),
+                p.password.as_ref().map_or("", Secret::expose),
+            ])
+        });
+        if let Some(cached) = self.alldebrid_cache.lock().unwrap().as_ref()
+            && cached.key_fp == key_fp
+            && cached.base_url == base_override
+            && cached.proxy_fp == proxy_fp
         {
-            return Ok(cached.clone());
+            return Ok(cached.provider.clone());
         }
         let mut cfg = AllDebridConfig::new(key);
         if let Some(b) = &base_override {
             cfg.base_url = b.clone();
         }
         cfg.policy = self.overrides.policy;
+        cfg.proxy = proxy;
         let provider = AllDebridProvider::new(cfg)?;
-        *self.alldebrid_cache.lock().unwrap() = Some((key_fp, base_override, provider.clone()));
+        *self.alldebrid_cache.lock().unwrap() = Some(CachedAllDebrid {
+            key_fp,
+            base_url: base_override,
+            proxy_fp,
+            provider: provider.clone(),
+        });
         Ok(provider)
     }
 
@@ -1271,6 +1335,129 @@ pub async fn check_usenet_profile(
             WorkerError::Other(e.to_string())
         }
     })
+}
+
+/// Result of an explicit connectivity and public-IP check for an HTTP provider.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ProxyCheck {
+    pub provider: ProxyProvider,
+    pub via_proxy: bool,
+    /// Display-safe proxy URL (`scheme://host[:port]`, never credentials).
+    pub proxy_url: Option<String>,
+    pub public_ip: String,
+    pub mullvad_exit_ip: Option<bool>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub latency_ms: u64,
+}
+
+const DEFAULT_IP_CHECK_ENDPOINTS: &[&str] = &[
+    "https://am.i.mullvad.net/json",
+    "https://api.ipify.org?format=json",
+];
+
+#[derive(serde::Deserialize)]
+struct IpProbePayload {
+    ip: String,
+    #[serde(default)]
+    mullvad_exit_ip: Option<bool>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    city: Option<String>,
+}
+
+/// Verifies outbound connectivity and reports the observed public IP for
+/// `provider` using its live [`NetworkSettings`] (explicit proxy when enabled,
+/// direct `.no_proxy()` otherwise). Never falls back to direct if a proxy is
+/// configured and unreachable.
+pub async fn check_network_proxy(
+    ctx: &WorkerContext,
+    provider: ProxyProvider,
+) -> Result<ProxyCheck, WorkerError> {
+    let proxy = ctx.proxy_for(provider)?;
+    let via_proxy = proxy.is_some();
+    let proxy_url = proxy.as_ref().and_then(ProxyConfig::display_url);
+    let client = guarded_client_with_proxy(
+        ctx.overrides.policy,
+        reborn_providers::http::USER_AGENT,
+        proxy.as_ref(),
+    )
+    .map_err(|e| WorkerError::Other(reborn_core::redact(&e.to_string())))?;
+
+    let endpoints: Vec<&str> = match &ctx.overrides.ip_check_url {
+        Some(url) => vec![url.as_str()],
+        None => DEFAULT_IP_CHECK_ENDPOINTS.to_vec(),
+    };
+    let mut last_err: Option<String> = None;
+    for endpoint in endpoints {
+        let parsed = url::Url::parse(endpoint)
+            .map_err(|_| WorkerError::Other("invalid IP check URL".into()))?;
+        check_url(&parsed, ctx.overrides.policy).map_err(|e| WorkerError::Other(e.to_string()))?;
+        let started = std::time::Instant::now();
+        let resp = match client
+            .get(parsed)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let fast_fail = via_proxy && (e.is_connect() || e.is_timeout());
+                let msg = reborn_core::redact(&e.without_url().to_string());
+                // If a proxy failed at connect/timeout level, fail fast without
+                // retrying another endpoint so broken tunnels report promptly.
+                if fast_fail {
+                    return Err(WorkerError::Other(format!("proxy unreachable: {msg}")));
+                }
+                last_err = Some(msg);
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = Some(format!("IP check returned HTTP {}", resp.status().as_u16()));
+            continue;
+        }
+        let body = match resp.bytes().await {
+            Ok(b) if b.len() <= 64 * 1024 => b,
+            Ok(_) => {
+                last_err = Some("IP check response too large".into());
+                continue;
+            }
+            Err(e) => {
+                last_err = Some(reborn_core::redact(&e.without_url().to_string()));
+                continue;
+            }
+        };
+        let payload: IpProbePayload = match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(_) => {
+                last_err = Some("invalid IP check JSON response".into());
+                continue;
+            }
+        };
+        let ip = payload.ip.trim();
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            last_err = Some("IP check did not return a valid IP address".into());
+            continue;
+        }
+        return Ok(ProxyCheck {
+            provider,
+            via_proxy,
+            proxy_url,
+            public_ip: ip.to_string(),
+            mullvad_exit_ip: payload.mullvad_exit_ip,
+            country: payload.country.filter(|s| !s.trim().is_empty()),
+            city: payload.city.filter(|s| !s.trim().is_empty()),
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    let detail = last_err.unwrap_or_else(|| "network check failed".into());
+    if via_proxy {
+        Err(WorkerError::Other(format!("proxy check failed: {detail}")))
+    } else {
+        Err(WorkerError::Other(detail))
+    }
 }
 
 /// Helper used by setup flows: store a secret, never echoing it.

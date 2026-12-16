@@ -180,6 +180,10 @@ async fn command(
             call::<SetSecret, _, _, _>(args, |a| service.set_secret(a.kind, a.profile, a.value))
                 .await
         }
+        "check_network_proxy" => {
+            call::<ProxyProviderArg, _, _, _>(args, |a| service.check_network_proxy(a.provider))
+                .await
+        }
         "check_alldebrid" => call::<Empty, _, _, _>(args, |_| service.check_alldebrid()).await,
         "check_usenet" => {
             call::<Role, _, _, _>(args, |a| service.check_usenet(a.role, a.profile)).await
@@ -222,6 +226,10 @@ struct SetSecret {
     kind: String,
     profile: Option<String>,
     value: String,
+}
+#[derive(serde::Deserialize)]
+struct ProxyProviderArg {
+    provider: String,
 }
 #[derive(serde::Deserialize)]
 struct Role {

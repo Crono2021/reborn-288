@@ -567,11 +567,13 @@ fn disk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 
 impl WorkerContext {
     fn direct_http_client(&self) -> Result<reqwest::Client, WorkerError> {
-        reborn_providers::net_guard::guarded_bulk_client(
+        let proxy = self.proxy_for(crate::config::ProxyProvider::Direct)?;
+        reborn_providers::net_guard::guarded_bulk_client_with_proxy(
             self.overrides.policy,
             reborn_providers::http::USER_AGENT,
+            proxy.as_ref(),
         )
-        .map_err(|e| WorkerError::Other(e.to_string()))
+        .map_err(|e| WorkerError::Other(reborn_core::redact(&e.to_string())))
     }
 
     fn direct_digest(urls: &[&str]) -> String {

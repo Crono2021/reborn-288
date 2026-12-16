@@ -141,6 +141,107 @@ pub struct CheckerSettings {
     pub profile: Option<String>,
 }
 
+/// HTTP provider that can opt in to an explicit outbound proxy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProvider {
+    Alldebrid,
+    Direct,
+}
+
+impl ProxyProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Alldebrid => "alldebrid",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "alldebrid" => Some(Self::Alldebrid),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit proxy settings for a single HTTP provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderProxy {
+    /// Route this provider through `url` when [`NetworkSettings::enabled`] is
+    /// also `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Proxy URL without embedded credentials (e.g. `socks5h://10.64.0.1:1080`,
+    /// `http://127.0.0.1:8080`, `https://proxy.example:443`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional proxy username; its password lives in the secret store under
+    /// `proxy.<provider>.password`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl ProviderProxy {
+    pub fn is_default(&self) -> bool {
+        !self.enabled && self.url.is_none() && self.username.is_none()
+    }
+}
+
+/// Optional outbound HTTP/SOCKS5 proxy settings, configured per HTTP provider.
+///
+/// Disabled by default (`enabled = false`): existing users keep direct
+/// `.no_proxy()` connections. Usenet (NNTP) and coordinator traffic never use
+/// these proxies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSettings {
+    /// Master toggle so proxying can be enabled or disabled without losing
+    /// saved URLs and without restarting the application.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Proxy settings for AllDebrid (API calls + unlocked file streams).
+    #[serde(default, skip_serializing_if = "ProviderProxy::is_default")]
+    pub alldebrid: ProviderProxy,
+    /// Proxy settings for direct HTTPS downloads («Enlace directo»).
+    #[serde(default, skip_serializing_if = "ProviderProxy::is_default")]
+    pub direct: ProviderProxy,
+}
+
+impl NetworkSettings {
+    pub fn is_default(&self) -> bool {
+        !self.enabled && self.alldebrid.is_default() && self.direct.is_default()
+    }
+
+    pub fn provider(&self, provider: ProxyProvider) -> &ProviderProxy {
+        match provider {
+            ProxyProvider::Alldebrid => &self.alldebrid,
+            ProxyProvider::Direct => &self.direct,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (label, p) in [("alldebrid", &self.alldebrid), ("direct", &self.direct)] {
+            if let Some(url) = &p.url {
+                reborn_providers::net_guard::validate_proxy_url(url)
+                    .map_err(|e| ConfigError::Invalid(format!("network.{label}: {e}")))?;
+            } else if self.enabled && p.enabled {
+                return Err(ConfigError::Invalid(format!(
+                    "network.{label}: proxy URL is required when enabled"
+                )));
+            }
+            if let Some(user) = &p.username
+                && (user.is_empty() || user.chars().any(char::is_control))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "network.{label}: invalid proxy username"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkerConfig {
     pub version: u32,
@@ -192,6 +293,11 @@ pub struct WorkerConfig {
     /// [`crate::requests::DEFAULT_REQUESTS_URL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests_url: Option<String>,
+    /// Optional outbound HTTP/SOCKS5 proxy settings for HTTP providers
+    /// (AllDebrid, direct HTTPS links). Disabled by default; Usenet (NNTP) and
+    /// coordinator traffic never use these proxies.
+    #[serde(default, skip_serializing_if = "NetworkSettings::is_default")]
+    pub network: NetworkSettings,
 }
 
 fn default_auto_update() -> bool {
@@ -218,6 +324,7 @@ impl Default for WorkerConfig {
             auto_update: true,
             checker: None,
             requests_url: None,
+            network: NetworkSettings::default(),
         }
     }
 }
@@ -386,6 +493,7 @@ impl WorkerConfig {
             return inv(format!("source profile '{a}' does not exist"));
         }
         self.schedule.validate().map_err(ConfigError::Invalid)?;
+        self.network.validate()?;
         if let Some(n) = &self.nick
             && reborn_protocol::normalize_nick(n).as_ref() != Ok(&Some(n.clone()))
         {
@@ -851,5 +959,32 @@ mod tests {
         checker.name = "second-checker".into();
         c.usenet_profiles.push(checker);
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn network_proxy_defaults_disabled_and_validates_strictly() {
+        let mut c = WorkerConfig::default();
+        assert!(!c.network.enabled);
+        assert!(c.network.is_default());
+        let json = serde_json::to_value(&c).unwrap();
+        assert!(
+            json.get("network").is_none(),
+            "default network settings should be omitted from worker.json"
+        );
+        let parsed: WorkerConfig = serde_json::from_value(json).unwrap();
+        assert!(parsed.network.is_default());
+
+        // Enabling a provider without a URL must fail validation (fail closed).
+        c.network.enabled = true;
+        c.network.alldebrid.enabled = true;
+        assert!(c.validate().is_err());
+
+        // Embedded credentials in the URL must be rejected.
+        c.network.alldebrid.url = Some("socks5h://user:pass@10.64.0.1:1080".into());
+        assert!(c.validate().is_err());
+
+        // Valid Mullvad WireGuard SOCKS5 URL passes while direct stays disabled.
+        c.network.alldebrid.url = Some("socks5h://10.64.0.1:1080".into());
+        c.validate().unwrap();
     }
 }

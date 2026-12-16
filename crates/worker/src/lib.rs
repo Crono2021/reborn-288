@@ -20,5 +20,7 @@ pub mod secrets;
 pub mod service;
 pub mod status;
 
-pub use config::{Paths, UsenetProfile, WorkerConfig};
-pub use runner::{WorkerContext, WorkerError};
+pub use config::{
+    NetworkSettings, Paths, ProviderProxy, ProxyProvider, UsenetProfile, WorkerConfig,
+};
+pub use runner::{ProxyCheck, WorkerContext, WorkerError};

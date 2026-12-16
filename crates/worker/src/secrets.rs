@@ -18,6 +18,9 @@ pub mod names {
     pub fn usenet_password(profile: &str) -> String {
         format!("usenet.{profile}.password")
     }
+    pub fn proxy_password(provider: &str) -> String {
+        format!("proxy.{provider}.password")
+    }
     pub const COORDINATOR_TOKEN: &str = "coordinator.token";
 }
 

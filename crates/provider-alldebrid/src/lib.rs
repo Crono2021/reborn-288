@@ -28,7 +28,7 @@
 use async_trait::async_trait;
 use reborn_core::Secret;
 use reborn_providers::http::{HttpByteSource, retry_after_secs};
-use reborn_providers::net_guard::{NetPolicy, guarded_bulk_client};
+use reborn_providers::net_guard::{NetPolicy, ProxyConfig, guarded_bulk_client_with_proxy};
 use reborn_providers::{
     ByteSource, OpenedStream, ResolvedLink, SourceError, SourceFile, SourceProvider,
 };
@@ -57,6 +57,8 @@ pub struct AllDebridConfig {
     /// Overridable for tests only; production uses [`DEFAULT_BASE_URL`].
     pub base_url: String,
     pub policy: NetPolicy,
+    /// Optional explicit outbound proxy (e.g. Mullvad SOCKS5 or HTTP/HTTPS).
+    pub proxy: Option<ProxyConfig>,
     /// How long to wait for delayed links / magnets to become ready.
     pub max_delayed_wait: Duration,
     pub delayed_poll_interval: Duration,
@@ -68,6 +70,7 @@ impl AllDebridConfig {
             api_key,
             base_url: DEFAULT_BASE_URL.into(),
             policy: NetPolicy::STRICT,
+            proxy: None,
             max_delayed_wait: Duration::from_secs(600),
             delayed_poll_interval: Duration::from_secs(5),
         }
@@ -347,8 +350,9 @@ impl AllDebridClient {
         reborn_providers::net_guard::check_url(&base, cfg.policy)
             .map_err(|e| SourceError::Blocked(e.to_string()))?;
         // The same client downloads the unlocked files.
-        let http = guarded_bulk_client(cfg.policy, ALLDEBRID_USER_AGENT)
-            .map_err(|e| SourceError::Unexpected(e.to_string()))?;
+        let http =
+            guarded_bulk_client_with_proxy(cfg.policy, ALLDEBRID_USER_AGENT, cfg.proxy.as_ref())
+                .map_err(|e| SourceError::Unexpected(reborn_core::redact(&e.to_string())))?;
         Ok(Self {
             http,
             cfg,

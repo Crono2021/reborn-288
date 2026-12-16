@@ -85,7 +85,7 @@ export function installMocks() {
         }
         const total = 4.7e9;
         return {
-          alldebrid_configured: sourceOk, source: cfg.source, source_configured: sourceOk, destination_configured: destination, coordinator_joined: joined,
+          alldebrid_configured: sourceOk, proxy_passwords_configured: { alldebrid: false, direct: false }, source: cfg.source, source_configured: sourceOk, destination_configured: destination, coordinator_joined: joined,
           upload_from_link: sourceOk, upload_from_nzb: destination,
           keyring_available: true, coordinator_url: joined ? coordUrl : null, default_coordinator_url: "https://coord.example",
           worker_running: running && destination, worker_error: forced === "problem" ? "worker: usenet: authentication failed (481): Authentication failed" : null,
@@ -120,6 +120,15 @@ export function installMocks() {
       case "get_config": return structuredClone(cfg);
       case "save_config": Object.assign(cfg, (args as { config: object }).config); return null;
       case "set_secret": return null;
+      case "check_network_proxy": {
+        const provider = ((args as { provider?: string })?.provider ?? "alldebrid") as "alldebrid" | "direct";
+        const net = cfg.network;
+        const p = provider === "direct" ? net?.direct : net?.alldebrid;
+        const via = Boolean(net?.enabled && p?.enabled && p?.url);
+        return via
+          ? { provider, via_proxy: true, proxy_url: p?.url ?? null, public_ip: "185.213.154.68", mullvad_exit_ip: true, country: "Spain", city: "Madrid", latency_ms: 38 }
+          : { provider, via_proxy: false, proxy_url: null, public_ip: "203.0.113.42", mullvad_exit_ip: false, country: "Spain", city: "Madrid", latency_ms: 19 };
+      }
       case "check_alldebrid": sourceOk = true; return { username: "demo", premium: true, premium_until: now + 86400 * 40 };
       case "check_usenet": {
         const role = (args as { role?: string }).role;

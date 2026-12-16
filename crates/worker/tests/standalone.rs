@@ -54,6 +54,7 @@ async fn env(schedule: schedule::SchedulePolicy) -> Env {
     let mut ctx = WorkerContext::open(Paths::under(dir.path()), cfg, secrets).unwrap();
     ctx.overrides = Overrides {
         alldebrid_base_url: Some(ad.base_url()),
+        ip_check_url: None,
         policy: NetPolicy::LOCAL_TESTING,
         retry_base: Duration::from_millis(10),
         schedule_tick: Duration::from_millis(50),

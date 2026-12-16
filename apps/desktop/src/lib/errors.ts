@@ -22,6 +22,8 @@ export function explain(raw: unknown, side?: "source" | "destination" | "coordin
   if (has(m, "authentication failed", /\b48[12]\b/)) return { key: "usenetLogin", fix: side === "source" ? "source" : "destination" };
   if (has(m, "unauthorized", "invalid token", "enrollment", /\b40[13]\b/)) return { key: "token", fix: "token" };
   if (has(m, "consent")) return { key: "consent", fix: null };
+  if (has(m, "invalid proxy", "proxy url", "proxy port", "proxy scheme", "proxy username", "proxy password")) return { key: "badProxy", fix: null };
+  if (has(m, "proxy unreachable", "proxy check failed", "socks")) return { key: "proxyUnreachable", fix: null };
   if (has(m, "invalid host", "dns", "failed to lookup", "nodename")) return { key: "badHost", fix: side === "coordinator" ? "token" : side === "source" ? "source" : "destination" };
   if (has(m, "timed out", "network error", "connection refused", "unreachable", "tls error", "error sending request"))
     return { key: "unreachable", fix: side === "coordinator" ? "token" : side === "source" ? "source" : side === "destination" ? "destination" : null };

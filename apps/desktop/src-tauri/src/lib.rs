@@ -53,7 +53,7 @@ async fn save_config(
     app.save_config(config, restart).await
 }
 
-/// Stores a secret typed by the user. `kind`: "alldebrid" | "usenet".
+/// Stores a secret typed by the user. `kind`: "alldebrid" | "usenet" | "proxy".
 #[tauri::command]
 async fn set_secret(
     app: State<'_, Arc<LocalService>>,
@@ -62,6 +62,14 @@ async fn set_secret(
     value: String,
 ) -> Res<()> {
     app.set_secret(kind, profile, value).await
+}
+
+#[tauri::command]
+async fn check_network_proxy(
+    app: State<'_, Arc<LocalService>>,
+    provider: String,
+) -> Res<reborn_worker::ProxyCheck> {
+    app.check_network_proxy(provider).await
 }
 
 #[tauri::command]
@@ -238,6 +246,7 @@ pub fn run() {
             get_config,
             save_config,
             set_secret,
+            check_network_proxy,
             check_alldebrid,
             check_usenet,
             set_manual_pause,

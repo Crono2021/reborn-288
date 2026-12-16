@@ -1,17 +1,18 @@
 // Global settings (top bar, every tab): Usenet and AllDebrid accounts, coordinator,
 // metadata keys, transfers and replica checks.
-import { CalendarClock, CloudDownload, Server, ShieldCheck, SlidersHorizontal, Users } from "lucide-react";
+import { CalendarClock, CloudDownload, Globe, Server, ShieldCheck, SlidersHorizontal, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CoordinatorJoin } from "../components/CoordinatorJoin";
 import EnvSecretHelp from "../components/EnvSecretHelp";
 import { MetadataKeys } from "../components/MetadataKeys";
+import { NetworkProxy, networkDraft, networkEditable, networkProblem, networkSettings, type NetworkDraft } from "../components/NetworkProxy";
 import { ScheduleForm, browserZone, scheduleDraft, schedulePolicy, type ScheduleDraft } from "../components/ScheduleForm";
 import { accountsFrom, accountsProblem, profilesFrom, UsenetAccounts, type AccountDraft } from "../components/UsenetAccounts";
 import { draftFrom } from "../components/UsenetForm";
 import { Button, Field, Input, More, Notice, PasswordInput, Section, Sheet } from "../components/ui";
 import { explain, type FixTarget } from "../lib/errors";
-import { ipc, isWeb, normalizeNick, roleDownloads, roleUploads, type Overview, type WorkerConfig } from "../lib/ipc";
+import { ipc, isWeb, normalizeNick, roleDownloads, roleUploads, type Overview, type ProxyCheck, type ProxyProvider, type WorkerConfig } from "../lib/ipc";
 
 function readableAccounts(config: WorkerConfig) {
   return accountsFrom(config).filter((a) => a.enabled && (roleDownloads(a.role) || a.role === "checker"));
@@ -33,6 +34,10 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const [nick, setNick] = useState("");
   const [upMBs, setUpMBs] = useState(0);
   const [schedule, setSchedule] = useState<ScheduleDraft>(scheduleDraft(null));
+  const [network, setNetwork] = useState<NetworkDraft>(networkDraft(null));
+  const [proxyChecks, setProxyChecks] = useState<Partial<Record<ProxyProvider, ProxyCheck>>>({});
+  const [testingProxy, setTestingProxy] = useState<ProxyProvider | null>(null);
+  const [savedProxyPass, setSavedProxyPass] = useState<{ alldebrid: boolean; direct: boolean }>({ alldebrid: false, direct: false });
   const [sinceReset, setSinceReset] = useState(0);
   const [language, setLanguage] = useState("es");
   const [busy, setBusy] = useState(false);
@@ -42,6 +47,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const [confirmClose, setConfirmClose] = useState(false);
   const headless = isWeb() && !ov.keyring_available;
   const usenetRef = useRef<HTMLDivElement>(null);
+  const networkRef = useRef<HTMLDivElement>(null);
   const refs = { alldebrid: useRef<HTMLDivElement>(null), source: usenetRef, destination: usenetRef, token: useRef<HTMLDivElement>(null), metadata: useRef<HTMLDivElement>(null), checker: useRef<HTMLDivElement>(null) };
 
   useEffect(() => {
@@ -51,6 +57,8 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     }
     setMsg(null);
     setApiKey("");
+    setProxyChecks({});
+    setSavedProxyPass(ov.proxy_passwords_configured ?? { alldebrid: false, direct: false });
     setConfirmLeave(false);
     setConfirmClose(false);
     let active = true;
@@ -61,10 +69,16 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       setNick(c.nick ?? "");
       setUpMBs(uploadLimitMBs(c));
       setSchedule(scheduleDraft(c.schedule));
+      setNetwork(networkDraft(c.network));
       setLanguage(c.language);
     });
     return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  useEffect(() => {
+    if (open && ov.proxy_passwords_configured) setSavedProxyPass(ov.proxy_passwords_configured);
+  }, [open, ov.proxy_passwords_configured]);
 
   useEffect(() => {
     if (open) setSinceReset(ov.usage.uploaded_since_reset ?? 0);
@@ -82,12 +96,14 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const savedAccountNames = new Set(cfg.usenet_profiles.map((p) => p.name));
   // Compare the editable form after applying its display defaults. The backend
   // config also contains legacy fields and values the form rounds for display.
-  const hasChanges = (!headless && apiKey.trim() !== "")
+  const nonNetworkChanges = (!headless && apiKey.trim() !== "")
     || nick !== (cfg.nick ?? "")
     || language !== cfg.language
     || upMBs !== uploadLimitMBs(cfg)
     || JSON.stringify(schedule) !== JSON.stringify(scheduleDraft(cfg.schedule))
     || JSON.stringify(accountEdits(accounts)) !== JSON.stringify(accountEdits(accountsFrom(cfg)));
+  const networkChanged = JSON.stringify(networkEditable(network)) !== JSON.stringify(networkEditable(networkDraft(cfg.network)));
+  const hasChanges = nonNetworkChanges || networkChanged;
   const askingToClose = confirmClose && hasChanges;
 
   function requestClose() {
@@ -112,7 +128,30 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       checker: checkerRemoved ? { profile: null } : checker,
       limits: { ...cfg!.limits, upload: Math.max(0, Math.round(upMBs * 1e6)) },
       schedule: schedulePolicy(cfg!.schedule, schedule),
+      network: networkSettings(network),
     };
+  }
+
+  async function storeProxySecrets() {
+    if (headless) return;
+    const nextSaved = { ...savedProxyPass };
+    for (const provider of ["alldebrid", "direct"] as const) {
+      const p = network[provider];
+      try {
+        if (p.clearPass) {
+          await ipc.setSecret("proxy", "", provider);
+          nextSaved[provider] = false;
+        } else if (p.pass.trim()) {
+          await ipc.setSecret("proxy", p.pass, provider);
+          nextSaved[provider] = true;
+        }
+      } catch (e) {
+        if (String(e) !== "no_keyring") throw e;
+        if (p.pass.trim()) nextSaved[provider] = true;
+        setMsg({ tone: "warn", text: t("err.noKeyring") });
+      }
+    }
+    setSavedProxyPass(nextSaved);
   }
 
   async function storeSecrets() {
@@ -127,6 +166,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     };
     if (apiKey.trim()) await put("alldebrid", apiKey);
     for (const a of accounts) if (a.draft.pass) await put("usenet", a.draft.pass, a.name);
+    await storeProxySecrets();
   }
 
   /** Reflect the saved values while preserving edits made during the request. */
@@ -136,6 +176,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     setNick((value) => value === nick ? next.nick ?? "" : value);
     setUpMBs((value) => value === upMBs ? uploadLimitMBs(next) : value);
     setSchedule((value) => value === schedule ? scheduleDraft(next.schedule) : value);
+    setNetwork((value) => value === network ? networkDraft(next.network) : value);
     setAccounts((drafts) => drafts.map((a) => {
       const submitted = accounts.find((p) => p.name === a.name);
       const saved = next.usenet_profiles.find((p) => p.name === a.name);
@@ -149,6 +190,68 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     usenetRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     setMsg({ tone: "bad", text: t(problem) });
     return false;
+  }
+
+  function validateNetwork(draft = network) {
+    const problem = networkProblem(draft);
+    if (!problem) return true;
+    networkRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    setMsg({ tone: "bad", text: t(problem) });
+    return false;
+  }
+
+  async function toggleNetworkMaster(enabled: boolean) {
+    const nextDraft: NetworkDraft = { ...network, enabled };
+    setNetwork(nextDraft);
+    setProxyChecks({});
+    // Toggle immediately without restarting the worker when there are no
+    // pending network edits and the resulting configuration is valid.
+    if (!networkChanged && networkProblem(nextDraft) === null) {
+      if (busy) return;
+      setBusy(true);
+      setMsg(null);
+      try {
+        const current = await ipc.getConfig();
+        const next: WorkerConfig = { ...current, network: networkSettings(nextDraft) };
+        await ipc.saveConfig(next, false);
+        setCfg(next);
+        setNetwork(networkDraft(next.network));
+        setMsg({ tone: "good", text: t(enabled ? "network.enabledSaved" : "network.disabledSaved") });
+      } catch (e) {
+        await ipc.getConfig().then((c) => { setCfg(c); setNetwork(networkDraft(c.network)); }).catch(() => {});
+        setMsg({ tone: "bad", text: t(`err.${explain(e).key}`) });
+      } finally {
+        setBusy(false);
+      }
+    }
+  }
+
+  async function testProxy(provider: ProxyProvider) {
+    if (busy || !validateNetwork()) return;
+    setBusy(true);
+    setTestingProxy(provider);
+    setMsg(null);
+    try {
+      const current = await ipc.getConfig();
+      const next: WorkerConfig = { ...current, network: networkSettings(network) };
+      await storeProxySecrets();
+      await ipc.saveConfig(next, false);
+      setCfg((prev) => prev ? { ...prev, network: next.network } : next);
+      setNetwork(networkDraft(next.network));
+      const res = await ipc.checkNetworkProxy(provider);
+      setProxyChecks((prev) => ({ ...prev, [provider]: res }));
+      setMsg({ tone: "good", text: t("settings.testOk") });
+    } catch (e) {
+      setProxyChecks((prev) => {
+        const copy = { ...prev };
+        delete copy[provider];
+        return copy;
+      });
+      setMsg({ tone: "bad", text: t(`err.${explain(e).key}`) });
+    } finally {
+      setTestingProxy(null);
+      setBusy(false);
+    }
   }
 
   async function saveImmediate(change: (current: WorkerConfig) => WorkerConfig | null, message: string) {
@@ -204,7 +307,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       setConfirmClose(false);
       return setMsg({ tone: "bad", text: t("err.nickMissing") });
     }
-    if (!validateAccounts()) {
+    if (!validateAccounts() || !validateNetwork()) {
       setConfirmClose(false);
       return;
     }
@@ -213,7 +316,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     try {
       const next = build();
       await storeSecrets();
-      await ipc.saveConfig(next, true);
+      await ipc.saveConfig(next, nonNetworkChanges);
       applySavedConfig(next);
       if (language !== i18n.language) i18n.changeLanguage(language);
       if (closeAfter) onClose();
@@ -230,6 +333,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   async function test(target: "alldebrid" | AccountDraft) {
     const side = target === "alldebrid" || !roleUploads(target.role) ? "source" : "destination";
     if (target !== "alldebrid" && !validateAccounts()) return;
+    if (!validateNetwork()) return;
     setBusy(true);
     setMsg(null);
     try {
@@ -332,6 +436,23 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
           <Section title="AllDebrid" icon={<CloudDownload size={16} />} aside={<TestButton onClick={() => test("alldebrid")} disabled={busy} />}>
             {headless ? <EnvSecretHelp name="REBORN_ALLDEBRID_API_KEY_FILE" onRecheck={onRecheck} /> :
               <Field label={t("settings.apikey")}><PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} /></Field>}
+          </Section>
+        </div>
+
+        <div ref={networkRef}>
+          <Section title={t("network.title")} icon={<Globe size={16} />}>
+            <NetworkProxy
+              value={network}
+              onChange={(next) => { setNetwork(next); setProxyChecks({}); }}
+              onToggleMaster={toggleNetworkMaster}
+              onTest={testProxy}
+              checks={proxyChecks}
+              savedPasswords={savedProxyPass}
+              testing={testingProxy}
+              busy={busy}
+              headless={headless}
+              onRecheck={onRecheck}
+            />
           </Section>
         </div>
 

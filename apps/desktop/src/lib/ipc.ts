@@ -160,6 +160,7 @@ export interface SchedulePolicy {
 }
 export interface Overview {
   alldebrid_configured: boolean;
+  proxy_passwords_configured?: { alldebrid: boolean; direct: boolean };
   /** «Subir» can take an AllDebrid link (the account is configured). */
   upload_from_link?: boolean;
   /** «Subir» can take an NZB (a Usenet account to download from is ready). */
@@ -249,6 +250,27 @@ export interface UsenetProfile {
   role?: UsenetRole | null;
   enabled?: boolean;
 }
+export type ProxyProvider = "alldebrid" | "direct";
+export interface ProviderProxy {
+  enabled: boolean;
+  url?: string | null;
+  username?: string | null;
+}
+export interface NetworkSettings {
+  enabled: boolean;
+  alldebrid?: ProviderProxy;
+  direct?: ProviderProxy;
+}
+export interface ProxyCheck {
+  provider: ProxyProvider;
+  via_proxy: boolean;
+  proxy_url: string | null;
+  public_ip: string;
+  mullvad_exit_ip: boolean | null;
+  country: string | null;
+  city: string | null;
+  latency_ms: number;
+}
 export interface WorkerConfig {
   version: number;
   language: string;
@@ -265,6 +287,8 @@ export interface WorkerConfig {
   collaborate_upload_profile?: string | null;
   /** When absent, a legacy dedicated checker can still be used. */
   checker?: { profile: string | null } | null;
+  /** Optional outbound proxy configuration for HTTP providers (disabled by default). */
+  network?: NetworkSettings;
 }
 export interface UsenetCheck {
   connected: boolean;
@@ -277,7 +301,8 @@ export const ipc = {
   community: () => call<CommunityOverview | null>("network_community"),
   getConfig: () => call<WorkerConfig>("get_config"),
   saveConfig: (config: WorkerConfig, restart = false) => call<void>("save_config", { config, restart }),
-  setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => call<void>("set_secret", { kind, value, profile }),
+  setSecret: (kind: "alldebrid" | "usenet" | "proxy", value: string, profile?: string) => call<void>("set_secret", { kind, value, profile }),
+  checkNetworkProxy: (provider: ProxyProvider) => call<ProxyCheck>("check_network_proxy", { provider }),
   checkAlldebrid: () => call<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
   checkUsenet: (role: "source" | "destination", profile?: string) => call<UsenetCheck>("check_usenet", { role, profile }),
   setManualPause: (paused: boolean) => call<void>("set_manual_pause", { paused }),

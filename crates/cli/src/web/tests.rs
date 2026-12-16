@@ -621,3 +621,46 @@ async fn collaborating_requires_a_nick() {
         "nick_required"
     );
 }
+
+#[tokio::test]
+async fn web_api_supports_proxy_config_and_check_network_proxy() {
+    let temp = TempDir::new().unwrap();
+    let alldebrid = AllDebridMock::start().await;
+    let nntp = mock_nntp().await;
+    let (service, _secrets) = service(&temp, &alldebrid, &nntp).await;
+    let auth = AuthState::new(None, false, false, vec![HOST.into()]).unwrap();
+    let mut client = Client::new(app(service, auth));
+    client.bootstrap().await;
+
+    // Invalid proxy provider is rejected cleanly.
+    let (status, _) = client
+        .command("check_network_proxy", json!({ "provider": "usenet" }))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Embedded credentials in a saved proxy URL are rejected by validation.
+    let (status, mut cfg) = client.command("get_config", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    cfg["network"] = json!({
+        "enabled": true,
+        "alldebrid": { "enabled": true, "url": "socks5h://u:p@10.64.0.1:1080" }
+    });
+    let (status, _) = client
+        .command("save_config", json!({ "config": cfg, "restart": false }))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Valid proxy configuration saves without restart and overview reports password flags.
+    cfg["network"] = json!({
+        "enabled": true,
+        "alldebrid": { "enabled": true, "url": "socks5h://10.64.0.1:1080", "username": "mullvad" }
+    });
+    let (status, _) = client
+        .command("save_config", json!({ "config": cfg, "restart": false }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ov) = client.command("overview", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ov["proxy_passwords_configured"]["alldebrid"], false);
+    assert_eq!(ov["proxy_passwords_configured"]["direct"], false);
+}

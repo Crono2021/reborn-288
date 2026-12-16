@@ -400,9 +400,12 @@ impl LocalService {
         ctx.config.save(&self.paths.config_file).map_err(err)?;
         old.limits.download.set_rate(ctx.config.limits.download);
         old.limits.upload.set_rate(ctx.config.limits.upload);
+        *old.network.write().unwrap() = ctx.config.network.clone();
         ctx.overrides = old.overrides.clone();
-        // keep the same limiter objects so running transfers follow changes
+        // keep the same limiter / network objects so running transfers and loops
+        // follow changes without restarting the worker or the app
         ctx.limits = Arc::clone(&old.limits);
+        ctx.network = Arc::clone(&old.network);
         ctx.scheduler = Arc::clone(&old.scheduler);
         ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
         ctx.replica = Arc::clone(&old.replica);
@@ -482,6 +485,16 @@ impl LocalService {
         }
         Ok(Overview {
             alldebrid_configured: ready.alldebrid,
+            proxy_passwords_configured: ProxyPasswordsView {
+                alldebrid: matches!(
+                    ctx.secrets.get(&names::proxy_password("alldebrid")),
+                    Ok(Some(_))
+                ),
+                direct: matches!(
+                    ctx.secrets.get(&names::proxy_password("direct")),
+                    Ok(Some(_))
+                ),
+            },
             upload_from_link: ready.alldebrid,
             upload_from_nzb: ready.source_usenet,
             source: ctx.config.source,
@@ -593,7 +606,7 @@ impl LocalService {
         Ok(())
     }
 
-    /// Stores a secret typed by the user. `kind`: "alldebrid" | "usenet".
+    /// Stores a secret typed by the user. `kind`: "alldebrid" | "usenet" | "proxy".
     pub async fn set_secret(
         &self,
         kind: String,
@@ -603,10 +616,24 @@ impl LocalService {
         let name = match kind.as_str() {
             "alldebrid" => names::ALLDEBRID_API_KEY.to_string(),
             "usenet" => names::usenet_password(profile.as_deref().ok_or("profile required")?),
+            "proxy" => {
+                let provider = profile
+                    .as_deref()
+                    .and_then(crate::config::ProxyProvider::parse)
+                    .ok_or("proxy provider required (alldebrid | direct)")?;
+                names::proxy_password(provider.as_str())
+            }
             _ => return Err("unknown secret kind".into()),
         };
         let v = Secret::new(value.trim());
         if v.is_empty() {
+            if kind == "proxy" {
+                let _ = self.secrets.session.delete(&name);
+                if self.secrets.keyring_available() {
+                    let _ = self.secrets.delete(&name);
+                }
+                return Ok(());
+            }
             return Err("empty value".into());
         }
         let result = match self.secrets.set(&name, &v) {
@@ -629,6 +656,15 @@ impl LocalService {
                 .invalidate_usenet_fingerprint(&profile);
         }
         result
+    }
+
+    pub async fn check_network_proxy(&self, provider: String) -> Res<runner::ProxyCheck> {
+        let provider = crate::config::ProxyProvider::parse(&provider)
+            .ok_or_else(|| format!("unknown proxy provider '{provider}'"))?;
+        let ctx = self.ctx.read().await.clone();
+        runner::check_network_proxy(&ctx, provider)
+            .await
+            .map_err(err)
     }
 
     pub async fn check_alldebrid(&self) -> Res<serde_json::Value> {
@@ -808,6 +844,7 @@ impl Readiness {
 #[derive(Serialize)]
 pub struct Overview {
     alldebrid_configured: bool,
+    proxy_passwords_configured: ProxyPasswordsView,
     /// «Subir» can take an AllDebrid link (the account is configured).
     upload_from_link: bool,
     /// «Subir» can take an NZB (a Usenet account to download from is ready).
@@ -841,6 +878,12 @@ pub struct Overview {
     update_status: reborn_updater::UpdateStatus,
     /// Usenet accounts with what each is used for.
     usenet_accounts: Vec<AccountView>,
+}
+
+#[derive(Serialize)]
+struct ProxyPasswordsView {
+    alldebrid: bool,
+    direct: bool,
 }
 
 #[derive(Serialize)]
